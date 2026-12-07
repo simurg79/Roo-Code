@@ -93,7 +93,11 @@ export class ParseWorkerClient implements ICodeParser {
 				reject,
 				signal,
 				cancel: () => {
-					if (this.active === pending) this.stop()
+					// Defer so a synchronous session stop retains the worker and waits for its exit.
+					if (this.active === pending)
+						queueMicrotask(() => {
+							if (!this.isStopped && this.active === pending) this.replaceWorker()
+						})
 					else {
 						this.queue = this.queue.filter((entry) => entry !== pending)
 						this.settle(pending, abortError())
@@ -112,13 +116,27 @@ export class ParseWorkerClient implements ICodeParser {
 		else pending.resolve(blocks)
 	}
 
+	// Design Decision 5: request cancellation must not stop the client or its queue.
+	private replaceWorker(): void {
+		clearTimeout(this.timer)
+		const cancelled = this.active!
+		this.active = undefined
+		const replaced = this.worker
+		this.worker = undefined
+		this.settle(cancelled, abortError())
+		void replaced?.terminate().catch(() => undefined)
+		this.dispatch()
+	}
+
 	private dispatch(): void {
 		if (this.isStopped || this.active || this.queue.length === 0) return
 		this.active = this.queue.shift()!
 		try {
 			if (!this.worker) {
-				this.worker = this.workerFactory()
-				this.worker.on("message", (reply) => {
+				const worker = this.workerFactory()
+				this.worker = worker
+				worker.on("message", (reply) => {
+					if (worker !== this.worker) return
 					if (reply.diagnostic) {
 						const { level, message, fields } = reply.diagnostic
 						codeIndexLog[level](message, fields)
@@ -142,8 +160,11 @@ export class ParseWorkerClient implements ICodeParser {
 					this.settle(completed, reply.error ? new Error(reply.error.message) : undefined, blocks)
 					this.dispatch()
 				})
-				this.worker.on("error", (error) => this.fail("parser-abort", error.message))
-				this.worker.on("exit", (code) => {
+				worker.on("error", (error) => {
+					if (worker === this.worker) this.fail("parser-abort", error.message)
+				})
+				worker.on("exit", (code) => {
+					if (worker !== this.worker) return
 					this.exitObserved = true
 					this.fail("parser-abort", `Parse worker exited (${code})`)
 					codeIndexLog.info(

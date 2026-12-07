@@ -178,19 +178,26 @@ export class FileWatcher implements IFileWatcher {
 		const subscription = this.failures.onDidRecord((failure) =>
 			failureBatch.record({ ...failure, willRetry: failure.state === "retrying" }),
 		)
+		let nextEvent = 0
+		let halted = false
 		try {
 			const results: FileProcessingResult[] = []
-			let nextEvent = 0
 			let completed = 0
 			this._onBatchProgressUpdate.fire({ processedInBatch: 0, totalInBatch: events.length })
 			const processNext = async () => {
-				while (nextEvent < events.length) {
+				while (!halted && nextEvent < events.length) {
 					throwIfAborted(this.signal)
 					const event = events[nextEvent++]
-					const result =
-						event.type === "delete"
-							? await this.removeFile(event.uri.fsPath)
-							: await this.processFile(event.uri.fsPath)
+					let result: FileProcessingResult
+					try {
+						result =
+							event.type === "delete"
+								? await this.removeFile(event.uri.fsPath)
+								: await this.processFile(event.uri.fsPath)
+					} catch (error) {
+						halted = true
+						throw error
+					}
 					throwIfAborted(this.signal)
 					results.push(result)
 					if (result.status === "success" || result.status === "skipped") {
@@ -213,6 +220,15 @@ export class FileWatcher implements IFileWatcher {
 				processedFiles: results,
 				batchError: errors.length ? new Error(`${errors.length} file changes could not be indexed`) : undefined,
 			})
+		} catch (error) {
+			// ADR-0010: a live-session non-parser abort must not lose never-started events.
+			if (!(error instanceof ParserFatalError) && !this.signal.aborted && !this.disposed) {
+				for (const event of events.slice(nextEvent)) {
+					if (!this.accumulatedEvents.has(event.uri.fsPath))
+						this.accumulatedEvents.set(event.uri.fsPath, event)
+				}
+			}
+			throw error
 		} finally {
 			subscription.dispose()
 			failureBatch.flush()
@@ -321,7 +337,12 @@ export class FileWatcher implements IFileWatcher {
 			)
 			throwIfAborted(signal)
 			return { path: filePath, status: "success" }
-		} catch (error) {
+		} catch (caught) {
+			let error = caught
+			// ADR-0010: without our cancellation, a parse abort means the parser stopped.
+			if (activity === "parse" && !signal.aborted && error instanceof Error && error.name === "AbortError") {
+				error = new ParserFatalError("parser-abort", filePath, "Parser was stopped during an active session")
+			}
 			if (
 				(activity === "read" || activity === "parse") &&
 				!signal.aborted &&
