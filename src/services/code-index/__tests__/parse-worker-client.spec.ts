@@ -2,6 +2,7 @@ import "./mock-code-index-log"
 import { codeIndexLog } from "../code-index-log"
 import { EventEmitter } from "node:events"
 import { ParseWorkerClient, type ParseRequest } from "../parse-worker-client"
+import { PARSE_TIMEOUT_MS } from "../constants"
 
 class MockWorker extends EventEmitter {
 	requests: ParseRequest[] = []
@@ -161,26 +162,100 @@ describe("ParseWorkerClient", () => {
 		client.stop()
 	})
 
-	it.each(["stop", "abort"])(
-		"%s synchronously settles active and queued requests without waiting for termination",
-		async (action) => {
+	it("stop synchronously settles active and queued requests without waiting for termination", async () => {
+		const worker = new MockWorker()
+		worker.terminate.mockReturnValue(new Promise(() => {}))
+		const client = new ParseWorkerClient(() => worker)
+		const active = client.parseFile("active.ts", options).catch((error) => error)
+		const queued = client.parseFile("queued.ts", options).catch((error) => error)
+		await drain()
+		client.stop()
+		expect(await active).toMatchObject({ name: "AbortError" })
+		expect(await queued).toMatchObject({ name: "AbortError" })
+		client.stop()
+		expect(worker.terminate).toHaveBeenCalledTimes(1)
+	})
+
+	it("same-turn stop after active cancellation waits for exit without replacing the worker", async () => {
+		const worker = new MockWorker()
+		const factory = vi.fn(() => worker)
+		const client = new ParseWorkerClient(factory)
+		const controller = new AbortController()
+		const active = client.parseFile("active.ts", { ...options, signal: controller.signal }).catch((error) => error)
+		const queued = client.parseFile("queued.ts", options).catch((error) => error)
+		const stopped = vi.fn()
+		const observedStop = client.stopped.then(stopped)
+		await drain()
+		controller.abort()
+		client.stop()
+		expect(await active).toMatchObject({ name: "AbortError" })
+		expect(await queued).toMatchObject({ name: "AbortError" })
+		await drain()
+		expect(worker.terminate).toHaveBeenCalledOnce()
+		expect(factory).toHaveBeenCalledOnce()
+		expect(worker.requests).toHaveLength(1)
+		expect(stopped).not.toHaveBeenCalled()
+		worker.emit("exit", 1)
+		await observedStop
+		expect(stopped).toHaveBeenCalledOnce()
+	})
+
+	// Design Decision 5 / ADR-0010: cancelling the in-flight request replaces the worker, never stops the client.
+	it("cancelling the active request rejects only it and continues the queue on a new worker", async () => {
+		const workers: MockWorker[] = []
+		const client = new ParseWorkerClient(() => {
 			const worker = new MockWorker()
 			worker.terminate.mockReturnValue(new Promise(() => {}))
-			const client = new ParseWorkerClient(() => worker)
-			const controller = new AbortController()
-			const active = client
-				.parseFile("active.ts", { ...options, signal: controller.signal })
-				.catch((error) => error)
-			const queued = client.parseFile("queued.ts", options).catch((error) => error)
-			await drain()
-			if (action === "stop") client.stop()
-			else controller.abort()
-			expect(await active).toMatchObject({ name: "AbortError" })
-			expect(await queued).toMatchObject({ name: "AbortError" })
-			client.stop()
-			expect(worker.terminate).toHaveBeenCalledTimes(1)
-		},
-	)
+			workers.push(worker)
+			return worker
+		})
+		const controller = new AbortController()
+		const first = client.parseFile("a.ts", { ...options, signal: controller.signal }).catch((error) => error)
+		const second = client.parseFile("b.ts", options)
+		await drain()
+		controller.abort()
+		expect(await first).toMatchObject({ name: "AbortError" })
+		await drain()
+		expect(workers).toHaveLength(2)
+		expect(workers[0].terminate).toHaveBeenCalledTimes(1)
+		expect(workers[1].requests.map((request) => request.filePath)).toEqual(["b.ts"])
+		workers[0].emit("message", { id: workers[1].requests[0].id, error: { message: "Aborted()", fatal: true } })
+		workers[0].emit("error", new Error("late"))
+		workers[0].emit("exit", 1)
+		workers[1].emit("message", { id: workers[1].requests[0].id, blocks: [] })
+		await expect(second).resolves.toEqual([])
+		const third = client.parseFile("c.ts", options)
+		await drain()
+		workers[1].emit("message", { id: workers[1].requests[1].id, blocks: [] })
+		await expect(third).resolves.toEqual([])
+		client.stop()
+	})
+
+	it("clears the cancelled request's deadline and times the next request from its own dispatch", async () => {
+		vi.useFakeTimers()
+		const workers: MockWorker[] = []
+		const client = new ParseWorkerClient(() => {
+			const worker = new MockWorker()
+			workers.push(worker)
+			return worker
+		}, 100)
+		const controller = new AbortController()
+		const first = client.parseFile("a.ts", { ...options, signal: controller.signal }).catch((error) => error)
+		await drain()
+		await vi.advanceTimersByTimeAsync(90)
+		controller.abort()
+		expect(await first).toMatchObject({ name: "AbortError" })
+		await vi.advanceTimersByTimeAsync(PARSE_TIMEOUT_MS + 1)
+		const second = client.parseFile("b.ts", options)
+		await drain()
+		await vi.advanceTimersByTimeAsync(90)
+		workers[1].emit("message", { id: workers[1].requests[0].id, blocks: [] })
+		await expect(second).resolves.toEqual([])
+		const hung = client.parseFile("c.ts", options).catch((error) => error)
+		await drain()
+		await vi.advanceTimersByTimeAsync(100)
+		expect(await hung).toMatchObject({ name: "ParserFatalError", category: "parse-timeout" })
+	})
 
 	// Spec FR6 / design Decision 3: a worker crash is a parser failure, even when no request is in flight.
 	it.each(["error", "exit"])("reports an idle worker %s as a parser failure on the next parse", async (failure) => {

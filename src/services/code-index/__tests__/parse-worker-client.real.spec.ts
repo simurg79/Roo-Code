@@ -4,7 +4,7 @@ import { copyFile, mkdtemp, readFile, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import * as path from "node:path"
 import { Worker } from "node:worker_threads"
-import { ParseWorkerClient } from "../parse-worker-client"
+import { ParseWorkerClient, type ParseReply } from "../parse-worker-client"
 import { INDEX_STOP_LIMIT_MS, PARSE_TIMEOUT_MS } from "../constants"
 
 const options = {
@@ -132,6 +132,43 @@ describe("ParseWorkerClient real worker (T15)", () => {
 			)
 		},
 	)
+
+	it("active cancellation physically exits the replaced WASM worker and completes queued and later parses", async () => {
+		const replaced = createWorker("wasm-hang")
+		const entered = new Promise<void>((resolve, reject) => {
+			replaced.once("error", reject)
+			replaced.on("message", (reply: ParseReply) => {
+				if (reply.diagnostic?.message === "parse worker entering wasm fault loop") resolve()
+			})
+		})
+		const exited = new Promise<number>((resolve) => replaced.once("exit", resolve))
+		let workerCount = 0
+		const client = new ParseWorkerClient(() => (workerCount++ === 0 ? replaced : createWorker()))
+		const controller = new AbortController()
+		const active = client
+			.parseFile("cancelled.ts", { ...options, signal: controller.signal })
+			.catch((error: unknown) => error)
+		const queued = client.parseFile("queued.ts", options).catch((error: unknown) => error)
+		try {
+			await within(entered, 5000)
+			expect(replaced.threadId).toBeGreaterThan(0)
+			controller.abort()
+			expect(await within(active, INDEX_STOP_LIMIT_MS)).toMatchObject({ name: "AbortError" })
+			expect(await within(exited, INDEX_STOP_LIMIT_MS)).toBeTypeOf("number")
+			expect(replaced.threadId).toBe(-1)
+			expect(await within(queued, 5000)).toEqual(
+				expect.arrayContaining([
+					expect.objectContaining({ content: expect.stringContaining("function example()") }),
+				]),
+			)
+			expect(await within(client.parseFile("later.ts", options), 5000)).not.toHaveLength(0)
+			expect(workerCount).toBe(2)
+		} finally {
+			client.stop()
+			await within(client.stopped, INDEX_STOP_LIMIT_MS)
+			await Promise.allSettled([active, queued])
+		}
+	})
 
 	it("injects a fatal abort and permits recovery with a new worker without the fault", async () => {
 		const failed = new ParseWorkerClient(() => createWorker("abort"))

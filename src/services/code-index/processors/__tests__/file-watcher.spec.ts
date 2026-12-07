@@ -1498,6 +1498,101 @@ describe("FileWatcher per-file completion", () => {
 		await client.stopped
 	})
 
+	// ADR-0010; spec 17, 22: a newer event cancels only that path's parse and never disables the parser.
+	it("a second event during a real in-flight parse indexes the newer content and later files", async () => {
+		const workers: ControlledWorker[] = []
+		const client = new ParseWorkerClient(() => {
+			const created = new ControlledWorker()
+			workers.push(created)
+			return created
+		})
+		const reply = () => {
+			const current = workers.at(-1)!
+			const request = current.requests.at(-1)!
+			current.emit("message", { id: request.id, blocks: blocks(request.filePath) })
+		}
+		parser = client
+		watcher.dispose()
+		watcher = makeWatcher()
+		await start(client)
+		await queue([fileA])
+		expect(workers[0].requests.map((request) => request.filePath)).toEqual([fileA])
+		contents.set(fileA, "newer a")
+		await queue([fileA])
+		expect(workers[0].terminate).toHaveBeenCalledOnce()
+		expect(workers.at(-1)!.requests.at(-1)!.content).toBe("newer a")
+		reply()
+		await drain()
+		expect(hashes[fileA]).toBe(hash("newer a"))
+		await queue([fileB])
+		reply()
+		await drain()
+		expect(hashes[fileB]).toBe(hash("content b"))
+		expect(fatal).not.toHaveBeenCalled()
+		expect(state.state).toBe("Indexed")
+		client.stop()
+	})
+
+	it("reports a parser stopped during a live session as a parser failure instead of stalling", async () => {
+		const worker = new ControlledWorker()
+		const client = new ParseWorkerClient(() => worker)
+		parser = client
+		watcher.dispose()
+		watcher = makeWatcher()
+		await start(client)
+		client.stop()
+		await queue([fileA])
+		expect(fatal).toHaveBeenCalledExactlyOnceWith(
+			expect.objectContaining({ name: "ParserFatalError", category: "parser-abort", filePath: fileA }),
+			"embeddings:orchestrator.parserFailed",
+		)
+		expect(state.state).toBe("Error")
+	})
+
+	it("requeues never-started events when a batch aborts partway in a live session", async () => {
+		const paths = Array.from({ length: 12 }, (_, fileNumber) => path.join(workspace, `${fileNumber}.ts`))
+		const aborted = new Set(paths.slice(0, 10))
+		vi.mocked(vscode.workspace.fs.stat).mockImplementation(async (uri) => {
+			if (aborted.delete(uri.fsPath)) throw new DOMException("interrupted", "AbortError")
+			const stat: vscode.FileStat = { type: 1, ctime: 0, mtime: 0, size: 1000 }
+			return stat
+		})
+		await start()
+		await queue(paths)
+		await vi.advanceTimersByTimeAsync(500)
+		await drain()
+		expect(hashes[paths[10]]).toBe(hash("content"))
+		expect(hashes[paths[11]]).toBe(hash("content"))
+		expect(fatal).not.toHaveBeenCalled()
+	})
+
+	it("halts surviving loops after a batch abort and processes each requeued event exactly once", async () => {
+		const paths = Array.from({ length: 11 }, (_, fileNumber) => path.join(workspace, `halt-${fileNumber}.ts`))
+		const metadata = paths.slice(0, 10).map(() => deferred<vscode.FileStat>())
+		const fileStat: vscode.FileStat = { type: 1, ctime: 0, mtime: 0, size: 1000 }
+		vi.mocked(vscode.workspace.fs.stat).mockImplementation(async (uri) => {
+			const index = paths.indexOf(uri.fsPath)
+			return index >= 0 && index < metadata.length ? metadata[index].promise : fileStat
+		})
+		const processing = vi.spyOn(watcher, "processFile")
+		await start()
+		await queue(paths)
+		expect(processing).toHaveBeenCalledTimes(10)
+		metadata[0].reject(new DOMException("interrupted", "AbortError"))
+		await drain()
+		metadata[1].resolve(fileStat)
+		await drain()
+		expect(hashes[paths[1]]).toBe(hash("content"))
+		expect(processing.mock.calls.map(([filePath]) => filePath)).not.toContain(paths[10])
+		for (const held of metadata.slice(2)) held.resolve(fileStat)
+		await drain()
+		await vi.advanceTimersByTimeAsync(500)
+		await drain()
+		expect(processing.mock.calls.filter(([filePath]) => filePath === paths[10])).toHaveLength(1)
+		expect(hashes[paths[10]]).toBe(hash("content"))
+		expect(fatal).not.toHaveBeenCalled()
+	})
+
 	it("T7 fully settled watcher stop reports stopped rather than partial", async () => {
 		const exit = deferred()
 		const worker = { stop: vi.fn(), stopped: exit.promise }
