@@ -19,8 +19,18 @@ vi.mock("../../../utils/storage", () => ({
 
 // Mock safeWriteJson to use plain fs writes in tests (avoids proper-lockfile issues)
 vi.mock("../../../utils/safeWriteJson", () => ({
-	safeWriteJson: vi.fn().mockImplementation(async (filePath: string, data: any) => {
+	LOCK_STALE_MS: 31_000,
+	safeWriteJson: vi.fn().mockImplementation(async (filePath: string, data: any, options?: any) => {
 		await fs.mkdir(path.dirname(filePath), { recursive: true })
+		if (options?.merge) {
+			let existing: unknown = null
+			try {
+				existing = JSON.parse(await fs.readFile(filePath, "utf8"))
+			} catch {
+				// missing or invalid
+			}
+			data = options.merge(existing, data)
+		}
 		await fs.writeFile(filePath, JSON.stringify(data, null, "\t"), "utf8")
 	}),
 }))
@@ -87,39 +97,59 @@ describe("TaskHistoryStore", () => {
 	})
 
 	describe("initialize()", () => {
-		it("initializes from empty state (no index, no task dirs)", async () => {
+		it("initializes from empty state (no task dirs)", async () => {
 			await store.initialize()
 			expect(store.getAll()).toEqual([])
 		})
 
-		it("initializes from existing index file", async () => {
+		it("initializes from per-task files and ignores a stale _index.json", async () => {
 			const tasksDir = path.join(tmpDir, "tasks")
-			await fs.mkdir(tasksDir, { recursive: true })
-
 			const item1 = makeHistoryItem({ id: "task-1", ts: 1000 })
 			const item2 = makeHistoryItem({ id: "task-2", ts: 2000 })
-
-			// Create task directories so reconciliation doesn't remove them
 			await fs.mkdir(path.join(tasksDir, "task-1"), { recursive: true })
 			await fs.mkdir(path.join(tasksDir, "task-2"), { recursive: true })
-
-			// Write per-task files
 			await fs.writeFile(path.join(tasksDir, "task-1", GlobalFileNames.historyItem), JSON.stringify(item1))
 			await fs.writeFile(path.join(tasksDir, "task-2", GlobalFileNames.historyItem), JSON.stringify(item2))
-
-			// Write index
-			const index = {
-				version: 1,
-				updatedAt: Date.now(),
-				entries: [item1, item2],
-			}
-			await fs.writeFile(path.join(tasksDir, GlobalFileNames.historyIndex), JSON.stringify(index))
+			const staleIndex = JSON.stringify({ version: 1, updatedAt: 0, entries: [makeHistoryItem({ id: "ghost" })] })
+			await fs.writeFile(path.join(tasksDir, "_index.json"), staleIndex)
 
 			await store.initialize()
 
-			expect(store.getAll()).toHaveLength(2)
-			expect(store.get("task-1")).toBeDefined()
-			expect(store.get("task-2")).toBeDefined()
+			expect(store.getAll().map((item) => item.id)).toEqual(["task-2", "task-1"])
+			expect(store.get("ghost")).toBeUndefined()
+			expect(await fs.readFile(path.join(tasksDir, "_index.json"), "utf8")).toBe(staleIndex)
+		})
+
+		it("skips non-task entries, corrupt files and records whose id differs from the directory", async () => {
+			const tasksDir = path.join(tmpDir, "tasks")
+			await fs.mkdir(path.join(tasksDir, "good"), { recursive: true })
+			await fs.mkdir(path.join(tasksDir, "corrupt"), { recursive: true })
+			await fs.mkdir(path.join(tasksDir, "mismatch"), { recursive: true })
+			await fs.mkdir(path.join(tasksDir, ".hidden"), { recursive: true })
+			await fs.writeFile(
+				path.join(tasksDir, "good", GlobalFileNames.historyItem),
+				JSON.stringify(makeHistoryItem({ id: "good" })),
+			)
+			await fs.writeFile(path.join(tasksDir, "corrupt", GlobalFileNames.historyItem), "{not json")
+			await fs.writeFile(
+				path.join(tasksDir, "mismatch", GlobalFileNames.historyItem),
+				JSON.stringify(makeHistoryItem({ id: "other" })),
+			)
+
+			await store.initialize()
+
+			expect(store.getAll().map((item) => item.id)).toEqual(["good"])
+		})
+
+		it("never creates _index.json", async () => {
+			await store.initialize()
+			await store.upsert(makeHistoryItem({ id: "a" }))
+			await store.upsert(makeHistoryItem({ id: "b" }))
+			await store.delete("a")
+			await store.reconcile()
+			store.dispose()
+			await new Promise((resolve) => setTimeout(resolve, 50))
+			await expect(fs.access(path.join(tmpDir, "tasks", "_index.json"))).rejects.toThrow()
 		})
 	})
 
@@ -232,6 +262,61 @@ describe("TaskHistoryStore", () => {
 			expect(result[0].id).toBe("item-2")
 			expect(result[1].id).toBe("item-1")
 		})
+
+		it("merges an uncached upsert with an existing record on disk", async () => {
+			await store.initialize()
+			const taskDir = path.join(tmpDir, "tasks", "disk-task")
+			await fs.mkdir(taskDir, { recursive: true })
+			await fs.writeFile(
+				path.join(taskDir, GlobalFileNames.historyItem),
+				JSON.stringify(makeHistoryItem({ id: "disk-task", childIds: ["c1"], mode: "code" })),
+			)
+
+			const { mode: _mode, ...incoming } = makeHistoryItem({ id: "disk-task", childIds: ["c2"], tokensIn: 7 })
+			await store.upsert(incoming as HistoryItem)
+
+			const persisted = JSON.parse(await fs.readFile(path.join(taskDir, GlobalFileNames.historyItem), "utf8"))
+			expect(persisted).toMatchObject({ mode: "code", tokensIn: 7, childIds: ["c1", "c2"] })
+			expect(store.get("disk-task")).toEqual(persisted)
+		})
+
+		it("clears a field passed as explicit undefined on disk and in memory", async () => {
+			await store.initialize()
+			await store.upsert(makeHistoryItem({ id: "clear-task", sessionCompletedAt: 5, awaitingChildId: "c" }))
+			await store.updateIfPresent("clear-task", () => ({
+				sessionCompletedAt: undefined,
+				awaitingChildId: undefined,
+			}))
+
+			const filePath = path.join(tmpDir, "tasks", "clear-task", GlobalFileNames.historyItem)
+			const persisted = JSON.parse(await fs.readFile(filePath, "utf8"))
+			expect(persisted).not.toHaveProperty("sessionCompletedAt")
+			expect(persisted).not.toHaveProperty("awaitingChildId")
+			expect(store.get("clear-task")!.sessionCompletedAt).toBeUndefined()
+			expect(store.get("clear-task")!.awaitingChildId).toBeUndefined()
+		})
+
+		it("clears a field passed as explicit undefined through upsert on disk and in memory", async () => {
+			await store.initialize()
+			const item = makeHistoryItem({ id: "clear-upsert-task", awaitingChildId: "child-1" })
+			await store.upsert(item)
+			await store.upsert({ ...item, awaitingChildId: undefined })
+
+			const filePath = path.join(tmpDir, "tasks", "clear-upsert-task", GlobalFileNames.historyItem)
+			const persisted = JSON.parse(await fs.readFile(filePath, "utf8"))
+			expect(persisted).not.toHaveProperty("awaitingChildId")
+			expect(store.get("clear-upsert-task")!.awaitingChildId).toBeUndefined()
+		})
+
+		it("leaves the cache unchanged when the write fails", async () => {
+			await store.initialize()
+			await store.upsert(makeHistoryItem({ id: "fail-task", tokensIn: 1 }))
+			const { safeWriteJson } = await import("../../../utils/safeWriteJson")
+			vi.mocked(safeWriteJson).mockRejectedValueOnce(new Error("EIO"))
+
+			await expect(store.upsert(makeHistoryItem({ id: "fail-task", tokensIn: 2 }))).rejects.toThrow("EIO")
+			expect(store.get("fail-task")!.tokensIn).toBe(1)
+		})
 	})
 
 	describe("delete()", () => {
@@ -251,6 +336,17 @@ describe("TaskHistoryStore", () => {
 			await store.initialize()
 			await expect(store.delete("non-existent")).resolves.not.toThrow()
 		})
+
+		it("updateIfPresent on a deleted task returns undefined and writes no file", async () => {
+			await store.initialize()
+			await store.upsert(makeHistoryItem({ id: "deleted-task" }))
+			await store.delete("deleted-task")
+
+			expect(await store.updateIfPresent("deleted-task", () => ({ tokensIn: 9 }))).toBeUndefined()
+			await expect(
+				fs.access(path.join(tmpDir, "tasks", "deleted-task", GlobalFileNames.historyItem)),
+			).rejects.toThrow()
+		})
 	})
 
 	describe("deleteMany()", () => {
@@ -269,7 +365,7 @@ describe("TaskHistoryStore", () => {
 	})
 
 	describe("reconcile()", () => {
-		it("detects tasks on disk missing from index", async () => {
+		it("detects tasks on disk missing from the cache", async () => {
 			await store.initialize()
 
 			// Manually create a task directory with history_item.json
@@ -302,6 +398,86 @@ describe("TaskHistoryStore", () => {
 			await store.reconcile()
 
 			expect(store.get("removed-task")).toBeUndefined()
+		})
+
+		it("evicts a task whose file is gone but keeps one whose file is being replaced", async () => {
+			await store.initialize()
+			await store.upsert(makeHistoryItem({ id: "gone" }))
+			await store.upsert(makeHistoryItem({ id: "mid-write" }))
+			const tasksDir = path.join(tmpDir, "tasks")
+			await fs.unlink(path.join(tasksDir, "gone", GlobalFileNames.historyItem))
+			await fs.unlink(path.join(tasksDir, "mid-write", GlobalFileNames.historyItem))
+			await fs.mkdir(path.join(tasksDir, "mid-write", `${GlobalFileNames.historyItem}.lock`))
+
+			await store.reconcile()
+
+			expect(store.get("gone")).toBeUndefined()
+			expect(store.get("mid-write")).toBeDefined()
+		})
+
+		it("evicts a task whose lock is stale", async () => {
+			await store.initialize()
+			await store.upsert(makeHistoryItem({ id: "stale-lock" }))
+			const taskDir = path.join(tmpDir, "tasks", "stale-lock")
+			await fs.unlink(path.join(taskDir, GlobalFileNames.historyItem))
+			const lockPath = path.join(taskDir, `${GlobalFileNames.historyItem}.lock`)
+			await fs.mkdir(lockPath)
+			const old = new Date(Date.now() - 60_000)
+			await fs.utimes(lockPath, old, old)
+
+			await store.reconcile()
+
+			expect(store.get("stale-lock")).toBeUndefined()
+		})
+
+		it("refreshes externally modified tasks and ignores id mismatches", async () => {
+			await store.initialize()
+			await store.upsert(makeHistoryItem({ id: "ext", tokensIn: 1 }))
+			const filePath = path.join(tmpDir, "tasks", "ext", GlobalFileNames.historyItem)
+			await store.reconcile()
+
+			await fs.writeFile(filePath, JSON.stringify(makeHistoryItem({ id: "ext", tokensIn: 2 })))
+			await fs.utimes(filePath, new Date(), new Date(Date.now() + 5_000))
+			await store.reconcile()
+			expect(store.get("ext")!.tokensIn).toBe(2)
+
+			await fs.writeFile(filePath, JSON.stringify(makeHistoryItem({ id: "intruder", tokensIn: 3 })))
+			await fs.utimes(filePath, new Date(), new Date(Date.now() + 10_000))
+			await store.reconcile()
+			expect(store.get("ext")!.tokensIn).toBe(2)
+			expect(store.get("intruder")).toBeUndefined()
+		})
+
+		it("skips re-reading a file whose mtime is unchanged", async () => {
+			await store.initialize()
+			const filePath = path.join(tmpDir, "tasks", "steady", GlobalFileNames.historyItem)
+			await fs.mkdir(path.dirname(filePath), { recursive: true })
+			await fs.writeFile(filePath, JSON.stringify(makeHistoryItem({ id: "steady", tokensIn: 1 })))
+			const fixedTime = new Date(Date.now() - 10_000)
+			await fs.utimes(filePath, fixedTime, fixedTime)
+			await store.reconcile()
+
+			// Same mtime with new content proves the file was not re-read.
+			await fs.writeFile(filePath, JSON.stringify(makeHistoryItem({ id: "steady", tokensIn: 2 })))
+			await fs.utimes(filePath, fixedTime, fixedTime)
+			await store.reconcile()
+			expect(store.get("steady")!.tokensIn).toBe(1)
+		})
+
+		it("re-reads a file after a local write", async () => {
+			await store.initialize()
+			await store.upsert(makeHistoryItem({ id: "local", tokensIn: 1 }))
+			const filePath = path.join(tmpDir, "tasks", "local", GlobalFileNames.historyItem)
+			const fixedTime = new Date(Date.now() - 10_000)
+			await fs.utimes(filePath, fixedTime, fixedTime)
+			await store.reconcile()
+
+			await store.upsert(makeHistoryItem({ id: "local", tokensIn: 42 }))
+			// Simulates another window rewriting the file in the same mtime tick as the local write.
+			await fs.writeFile(filePath, JSON.stringify(makeHistoryItem({ id: "local", tokensIn: 77 })))
+			await fs.utimes(filePath, fixedTime, fixedTime)
+			await store.reconcile()
+			expect(store.get("local")!.tokensIn).toBe(77)
 		})
 	})
 
@@ -393,6 +569,7 @@ describe("TaskHistoryStore", () => {
 			const persisted = JSON.parse(raw)
 			expect(persisted.task).toBe("Original task text")
 			expect(persisted.tokensIn).toBe(999)
+			await expect(fs.access(path.join(tasksDir, "_index.json"))).rejects.toThrow()
 		})
 
 		it("is idempotent (can be called multiple times safely)", async () => {
@@ -410,37 +587,14 @@ describe("TaskHistoryStore", () => {
 		})
 	})
 
-	describe("flushIndex()", () => {
-		it("writes index to disk on flush", async () => {
+	describe("invalidateAll()", () => {
+		it("clears the cache so the next reconcile reloads every task", async () => {
 			await store.initialize()
-
-			await store.upsert(makeHistoryItem({ id: "flush-task" }))
-			await store.flushIndex()
-
-			const indexPath = path.join(tmpDir, "tasks", GlobalFileNames.historyIndex)
-			const raw = await fs.readFile(indexPath, "utf8")
-			const index = JSON.parse(raw)
-
-			expect(index.version).toBe(1)
-			expect(index.entries).toHaveLength(1)
-			expect(index.entries[0].id).toBe("flush-task")
-		})
-	})
-
-	describe("dispose()", () => {
-		it("flushes index on dispose", async () => {
-			await store.initialize()
-
-			await store.upsert(makeHistoryItem({ id: "dispose-task" }))
-			store.dispose()
-
-			// Give the flush a moment to complete
-			await new Promise((resolve) => setTimeout(resolve, 100))
-
-			const indexPath = path.join(tmpDir, "tasks", GlobalFileNames.historyIndex)
-			const raw = await fs.readFile(indexPath, "utf8")
-			const index = JSON.parse(raw)
-			expect(index.entries).toHaveLength(1)
+			await store.upsert(makeHistoryItem({ id: "reload" }))
+			await store.invalidateAll()
+			expect(store.getAll()).toEqual([])
+			await store.reconcile()
+			expect(store.get("reload")).toBeDefined()
 		})
 	})
 

@@ -15,64 +15,37 @@ describe("readTaskSessionsFromStoragePath", () => {
 		await fs.rm(tempDir, { recursive: true, force: true })
 	})
 
-	it("reads sessions from _index.json and sorts by timestamp descending", async () => {
-		const tasksDir = path.join(tempDir, "tasks")
-		await fs.mkdir(path.join(tasksDir, "a"), { recursive: true })
-		await fs.mkdir(path.join(tasksDir, "b"), { recursive: true })
-
+	async function writeTask(taskId: string, record: unknown) {
+		const taskDir = path.join(tempDir, "tasks", taskId)
+		await fs.mkdir(taskDir, { recursive: true })
 		await fs.writeFile(
-			path.join(tasksDir, "_index.json"),
-			JSON.stringify({
-				entries: [
-					{ id: "a", task: "Task A", ts: 100, status: "completed" },
-					{ id: "b", task: "Task B", ts: 300, mode: "code" },
-					{ id: "invalid", ts: 200 },
-				],
-			}),
+			path.join(taskDir, "history_item.json"),
+			typeof record === "string" ? record : JSON.stringify(record),
 		)
+	}
 
-		const sessions = await readTaskSessionsFromStoragePath(tempDir)
-
-		expect(sessions).toEqual([
-			{ id: "b", task: "Task B", ts: 300, mode: "code", workspace: undefined, status: undefined },
-			{ id: "a", task: "Task A", ts: 100, mode: undefined, workspace: undefined, status: "completed" },
-		])
-	})
-
-	it("merges missing sessions from tasks/<id>/history_item.json", async () => {
-		const tasksDir = path.join(tempDir, "tasks")
-		await fs.mkdir(path.join(tasksDir, "a"), { recursive: true })
-		await fs.mkdir(path.join(tasksDir, "c"), { recursive: true })
-
-		await fs.writeFile(
-			path.join(tasksDir, "_index.json"),
-			JSON.stringify({
-				entries: [{ id: "a", task: "Task A", ts: 100 }],
-			}),
-		)
-		await fs.writeFile(
-			path.join(tasksDir, "c", "history_item.json"),
-			JSON.stringify({ id: "c", task: "Task C", ts: 500, workspace: "/tmp/project" }),
-		)
+	it("reads sessions from per-task files and sorts by timestamp descending", async () => {
+		await writeTask("a", { id: "a", task: "Task A", ts: 100, status: "completed" })
+		await writeTask("b", { id: "b", task: "Task B", ts: 300, mode: "code" })
+		await writeTask("c", { id: "c", task: "Task C", ts: 500, workspace: "/tmp/project" })
 
 		const sessions = await readTaskSessionsFromStoragePath(tempDir)
 
 		expect(sessions).toEqual([
 			{ id: "c", task: "Task C", ts: 500, workspace: "/tmp/project", mode: undefined, status: undefined },
-			{ id: "a", task: "Task A", ts: 100, workspace: undefined, mode: undefined, status: undefined },
+			{ id: "b", task: "Task B", ts: 300, mode: "code", workspace: undefined, status: undefined },
+			{ id: "a", task: "Task A", ts: 100, mode: undefined, workspace: undefined, status: "completed" },
 		])
 	})
 
-	it("removes stale index entries that have no on-disk task directory", async () => {
-		const tasksDir = path.join(tempDir, "tasks")
-		await fs.mkdir(path.join(tasksDir, "live"), { recursive: true })
-
+	it("ignores an outdated _index.json", async () => {
+		await writeTask("live", { id: "live", task: "Live Task", ts: 100 })
 		await fs.writeFile(
-			path.join(tasksDir, "_index.json"),
+			path.join(tempDir, "tasks", "_index.json"),
 			JSON.stringify({
 				entries: [
 					{ id: "stale", task: "Stale Task", ts: 999 },
-					{ id: "live", task: "Live Task", ts: 100 },
+					{ id: "live", task: "Old title", ts: 1 },
 				],
 			}),
 		)
@@ -84,22 +57,16 @@ describe("readTaskSessionsFromStoragePath", () => {
 		])
 	})
 
-	it("ignores malformed JSON and invalid history entries", async () => {
-		const tasksDir = path.join(tempDir, "tasks")
-		await fs.mkdir(path.join(tasksDir, "good"), { recursive: true })
-		await fs.mkdir(path.join(tasksDir, "bad-json"), { recursive: true })
-		await fs.mkdir(path.join(tasksDir, "bad-shape"), { recursive: true })
+	it("rejects a record whose id differs from its directory name", async () => {
+		await writeTask("dir-name", { id: "other-id", task: "Mismatched", ts: 10 })
 
-		await fs.writeFile(path.join(tasksDir, "_index.json"), "{not-valid-json")
-		await fs.writeFile(
-			path.join(tasksDir, "good", "history_item.json"),
-			JSON.stringify({ id: "good", task: "Good Task", ts: 10, status: "active" }),
-		)
-		await fs.writeFile(path.join(tasksDir, "bad-json", "history_item.json"), "{oops")
-		await fs.writeFile(
-			path.join(tasksDir, "bad-shape", "history_item.json"),
-			JSON.stringify({ id: "bad-shape", task: 123, ts: "not-a-number" }),
-		)
+		await expect(readTaskSessionsFromStoragePath(tempDir)).resolves.toEqual([])
+	})
+
+	it("ignores malformed JSON and invalid history entries", async () => {
+		await writeTask("good", { id: "good", task: "Good Task", ts: 10, status: "active" })
+		await writeTask("bad-json", "{oops")
+		await writeTask("bad-shape", { id: "bad-shape", task: 123, ts: "not-a-number" })
 
 		const sessions = await readTaskSessionsFromStoragePath(tempDir)
 

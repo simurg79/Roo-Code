@@ -104,9 +104,7 @@ describe("session history backend", () => {
 	})
 
 	afterEach(async () => {
-		await store.flushIndex()
 		store.dispose()
-		await store.flushIndex()
 		await fs.rm(storagePath, { recursive: true, force: true })
 		vi.restoreAllMocks()
 	})
@@ -126,7 +124,6 @@ describe("session history backend", () => {
 		await persisted.invalidate("A")
 		expect(persisted.get("A")!.sessionCompletedAt).toBe(timestamp)
 		persisted.dispose()
-		await persisted.flushIndex()
 		expect(await (task as any).saveClineMessages()).toBe(true)
 		expect(store.get("A")!.sessionCompletedAt).toBe(timestamp)
 		await provider.reopenSession("B")
@@ -138,7 +135,15 @@ describe("session history backend", () => {
 		await reloaded.invalidate("A")
 		expect(reloaded.get("A")!.sessionCompletedAt).toBeUndefined()
 		reloaded.dispose()
-		await reloaded.flushIndex()
+	})
+
+	it("clearing awaitingChildId during deletion repair removes it on disk", async () => {
+		await provider.deleteTaskWithId("C")
+		const persisted = JSON.parse(
+			await fs.readFile(path.join(storagePath, "tasks", "B", "history_item.json"), "utf8"),
+		)
+		expect(persisted).not.toHaveProperty("awaitingChildId")
+		expect(persisted.status).toBe("active")
 	})
 
 	it("SH-05: inspecting A preserves the continuation and restores C's saved mode and relationships", async () => {
@@ -195,7 +200,6 @@ describe("session history backend", () => {
 			await provider.removeClineFromStack()
 		}
 		if (operation === "reload") {
-			await store.flushIndex()
 			const reloaded = new TaskHistoryStore(storagePath)
 			for (const entry of chain) {
 				await reloaded.invalidate(entry.id)
@@ -204,7 +208,6 @@ describe("session history backend", () => {
 				taskId: "C",
 			})
 			reloaded.dispose()
-			await reloaded.flushIndex()
 		}
 		await provider.resumeSession("A")
 		expect(opened.at(-1)?.id).toBe("C")

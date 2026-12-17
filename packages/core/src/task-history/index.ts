@@ -4,7 +4,6 @@ import * as path from "path"
 import type { HistoryItem } from "@roo-code/types"
 
 const HISTORY_ITEM_FILENAME = "history_item.json"
-const HISTORY_INDEX_FILENAME = "_index.json"
 
 export interface TaskSessionEntry {
 	id: string
@@ -56,17 +55,7 @@ async function readJsonFile(filePath: string): Promise<unknown | undefined> {
 
 export async function readTaskSessionsFromStoragePath(storageBasePath: string): Promise<TaskSessionEntry[]> {
 	const tasksDir = path.join(storageBasePath, "tasks")
-	const sessionsById = new Map<string, TaskSessionEntry>()
-
-	const historyIndex = await readJsonFile(path.join(tasksDir, HISTORY_INDEX_FILENAME))
-	const indexEntries = isRecord(historyIndex) && Array.isArray(historyIndex.entries) ? historyIndex.entries : []
-
-	for (const entry of indexEntries) {
-		const session = extractSessionEntry(entry)
-		if (session) {
-			sessionsById.set(session.id, session)
-		}
-	}
+	const sessions: TaskSessionEntry[] = []
 
 	let taskDirs: string[] = []
 
@@ -76,30 +65,18 @@ export async function readTaskSessionsFromStoragePath(storageBasePath: string): 
 			.filter((entry) => entry.isDirectory() && !entry.name.startsWith("_") && !entry.name.startsWith("."))
 			.map((entry) => entry.name)
 	} catch {
-		// No tasks directory; return index-derived entries only.
+		// No tasks directory.
 	}
 
 	for (const taskId of taskDirs) {
-		if (sessionsById.has(taskId)) {
-			continue
-		}
-
 		const historyItem = await readJsonFile(path.join(tasksDir, taskId, HISTORY_ITEM_FILENAME))
 		const session = extractSessionEntry(historyItem)
 
-		if (session) {
-			sessionsById.set(session.id, session)
+		// Same rule as the extension's TaskHistoryStore: the record must belong to its directory.
+		if (session && session.id === taskId) {
+			sessions.push(session)
 		}
 	}
 
-	if (taskDirs.length > 0) {
-		const onDiskIds = new Set(taskDirs)
-		for (const sessionId of sessionsById.keys()) {
-			if (!onDiskIds.has(sessionId)) {
-				sessionsById.delete(sessionId)
-			}
-		}
-	}
-
-	return Array.from(sessionsById.values()).sort((a, b) => b.ts - a.ts)
+	return sessions.sort((a, b) => b.ts - a.ts)
 }

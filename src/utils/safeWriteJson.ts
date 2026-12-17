@@ -16,7 +16,16 @@ export interface SafeWriteJsonOptions {
 	 * @default false
 	 */
 	prettyPrint?: boolean
+
+	/**
+	 * Read the current file under the lock and write `merge(existing, data)` instead of `data`,
+	 * making read-modify-write atomic across processes. `existing` is null when the file is
+	 * missing or not valid JSON; any other read error is thrown.
+	 */
+	merge?: (existing: unknown, incoming: unknown) => unknown
 }
+
+export const LOCK_STALE_MS = 31_000
 
 /**
  * Safely writes JSON data to a file.
@@ -56,7 +65,7 @@ async function safeWriteJson(filePath: string, data: any, options?: SafeWriteJso
 	const lockStartedAt = Date.now()
 	try {
 		releaseLock = await lockfile.lock(absoluteFilePath, {
-			stale: 31000, // Stale after 31 seconds
+			stale: LOCK_STALE_MS,
 			update: 10000, // Update mtime every 10 seconds to prevent staleness if operation is long
 			realpath: false, // the file may not exist yet, which is acceptable
 			retries: {
@@ -89,6 +98,21 @@ async function safeWriteJson(filePath: string, data: any, options?: SafeWriteJso
 	let actualTempBackupFilePath: string | null = null
 
 	try {
+		// Inside try/finally so a failing read or merge still releases the lock.
+		if (options?.merge) {
+			let existing: unknown = null
+			try {
+				existing = JSON.parse(await fs.readFile(absoluteFilePath, "utf8"))
+			} catch (error: unknown) {
+				const code =
+					error && typeof error === "object" && "code" in error ? (error as { code: string }).code : undefined
+				if (!(error instanceof SyntaxError) && code !== "ENOENT") {
+					throw error
+				}
+			}
+			data = options.merge(existing, data)
+		}
+
 		// Step 1: Write data to a new temporary file.
 		actualTempNewFilePath = path.join(
 			path.dirname(absoluteFilePath),

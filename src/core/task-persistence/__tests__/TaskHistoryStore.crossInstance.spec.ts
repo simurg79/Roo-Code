@@ -15,8 +15,18 @@ vi.mock("../../../utils/storage", () => ({
 
 // Mock safeWriteJson to use plain fs writes in tests (avoids proper-lockfile issues)
 vi.mock("../../../utils/safeWriteJson", () => ({
-	safeWriteJson: vi.fn().mockImplementation(async (filePath: string, data: any) => {
+	LOCK_STALE_MS: 31_000,
+	safeWriteJson: vi.fn().mockImplementation(async (filePath: string, data: any, options?: any) => {
 		await fs.mkdir(path.dirname(filePath), { recursive: true })
+		if (options?.merge) {
+			let existing: unknown = null
+			try {
+				existing = JSON.parse(await fs.readFile(filePath, "utf8"))
+			} catch {
+				// missing or invalid
+			}
+			data = options.merge(existing, data)
+		}
 		await fs.writeFile(filePath, JSON.stringify(data, null, "\t"), "utf8")
 	}),
 }))
@@ -161,5 +171,33 @@ describe("TaskHistoryStore cross-instance safety", () => {
 
 		expect(storeA.getAll().length).toBe(10)
 		expect(storeB.getAll().length).toBe(10)
+	})
+
+	it("two windows changing different fields of the same task keep both changes", async () => {
+		await storeA.initialize()
+		await storeA.upsert(makeHistoryItem({ id: "shared", tokensIn: 1, task: "original" }))
+		await storeB.initialize()
+
+		await storeA.updateIfPresent("shared", () => ({ tokensIn: 500 }))
+		await storeB.updateIfPresent("shared", () => ({ task: "renamed", sessionCompletedAt: 99 }))
+
+		const filePath = path.join(tmpDir, "tasks", "shared", GlobalFileNames.historyItem)
+		const persisted = JSON.parse(await fs.readFile(filePath, "utf8"))
+		expect(persisted).toMatchObject({ tokensIn: 500, task: "renamed", sessionCompletedAt: 99 })
+		expect(storeB.get("shared")).toMatchObject({ tokensIn: 500, task: "renamed", sessionCompletedAt: 99 })
+	})
+
+	it("two windows adding different childIds keep both without duplicates", async () => {
+		await storeA.initialize()
+		await storeA.upsert(makeHistoryItem({ id: "parent", childIds: ["c0"] }))
+		await storeB.initialize()
+
+		await storeA.updateIfPresent("parent", (item) => ({ childIds: [...(item.childIds ?? []), "c1"] }))
+		await storeB.updateIfPresent("parent", (item) => ({ childIds: [...(item.childIds ?? []), "c2"] }))
+
+		const filePath = path.join(tmpDir, "tasks", "parent", GlobalFileNames.historyItem)
+		const persisted = JSON.parse(await fs.readFile(filePath, "utf8"))
+		expect([...persisted.childIds].sort()).toEqual(["c0", "c1", "c2"])
+		expect([...storeB.get("parent")!.childIds!].sort()).toEqual(["c0", "c1", "c2"])
 	})
 })
