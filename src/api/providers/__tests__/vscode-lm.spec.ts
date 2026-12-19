@@ -39,14 +39,16 @@ vi.mock("vscode", () => {
 				dispose: vi.fn(),
 			})),
 		},
-		CancellationTokenSource: vi.fn(() => ({
-			token: {
-				isCancellationRequested: false,
-				onCancellationRequested: vi.fn(),
-			},
-			cancel: vi.fn(),
-			dispose: vi.fn(),
-		})),
+		CancellationTokenSource: vi.fn(() => {
+			const token = { isCancellationRequested: false, onCancellationRequested: vi.fn() }
+			return {
+				token,
+				cancel: vi.fn(() => {
+					token.isCancellationRequested = true
+				}),
+				dispose: vi.fn(),
+			}
+		}),
 		CancellationError: class CancellationError extends Error {
 			constructor() {
 				super("Operation cancelled")
@@ -358,6 +360,99 @@ describe("VsCodeLmHandler", () => {
 			mockLanguageModelChat.countTokens.mockResolvedValue(10)
 
 			handler["client"] = mockLanguageModelChat
+		})
+
+		describe("final output token counting", () => {
+			const FINAL_RESPONSE = "final response"
+			const FINAL_RESPONSE_LENGTH_ESTIMATE = Math.ceil(FINAL_RESPONSE.length / 3)
+
+			function startFinalCount(count: (text: unknown, token?: unknown) => Promise<number>) {
+				mockLanguageModelChat.countTokens.mockImplementation((text: unknown, token?: unknown) => {
+					if (text === FINAL_RESPONSE) return count(text, token)
+					return (token as { isCancellationRequested?: boolean } | undefined)?.isCancellationRequested
+						? Promise.reject(new vscode.CancellationError())
+						: Promise.resolve(10)
+				})
+				mockLanguageModelChat.sendRequest.mockResolvedValueOnce({
+					stream: (async function* () {
+						yield new vscode.LanguageModelTextPart(FINAL_RESPONSE)
+					})(),
+				})
+				return collectStream(
+					handler.createMessage("system", [{ role: "user", content: "hello" }], { taskId: "test-task" }),
+				)
+			}
+
+			it("ends at the deadline, estimates output tokens, and leaves later token counts usable", async () => {
+				vi.useFakeTimers()
+				const warn = vi.spyOn(console, "warn").mockImplementation(() => {})
+				let finishCount!: (tokens: number) => void
+				const stalledCount = new Promise<number>((resolve) => {
+					finishCount = resolve
+				})
+				let finished = false
+				let timeoutToken: { isCancellationRequested: boolean } | undefined
+				const stream = startFinalCount((_text, token) => {
+					timeoutToken = token as { isCancellationRequested: boolean }
+					return stalledCount
+				}).then((chunks) => {
+					finished = true
+					return chunks
+				})
+				try {
+					// Let the input count, stream and final count start without advancing the deadline.
+					await vi.advanceTimersByTimeAsync(0)
+					const source = handler["currentRequestCancellation"]!
+					expect(mockLanguageModelChat.countTokens).toHaveBeenCalledWith(FINAL_RESPONSE, expect.any(Object))
+					expect(timeoutToken).toBeDefined()
+					expect(timeoutToken!.isCancellationRequested).toBe(false)
+					await vi.advanceTimersByTimeAsync(4_999)
+					expect(finished).toBe(false)
+					expect(timeoutToken!.isCancellationRequested).toBe(false)
+					await vi.advanceTimersByTimeAsync(1)
+					expect(finished).toBe(true)
+					expect(await stream).toContainEqual(
+						expect.objectContaining({ type: "usage", outputTokens: FINAL_RESPONSE_LENGTH_ESTIMATE }),
+					)
+					expect(timeoutToken!.isCancellationRequested).toBe(true)
+					expect(source.cancel).not.toHaveBeenCalled()
+					expect(warn).toHaveBeenCalledWith("Roo Code <Language Model API>: Token count timed out")
+					await expect(handler.countTokens([{ type: "text", text: "next count" }])).resolves.toBe(10)
+					expect(mockLanguageModelChat.countTokens).toHaveBeenLastCalledWith(
+						"next count",
+						expect.objectContaining({ isCancellationRequested: false }),
+					)
+				} finally {
+					finishCount(42)
+					await stream
+					warn.mockRestore()
+					vi.useRealTimers()
+				}
+			})
+
+			it.each([
+				["success", () => Promise.resolve(42), 42],
+				["rejection", () => Promise.reject(new Error("tokenizer unavailable")), FINAL_RESPONSE_LENGTH_ESTIMATE],
+				["cancellation", () => Promise.reject(new vscode.CancellationError()), FINAL_RESPONSE_LENGTH_ESTIMATE],
+			] as const)(
+				"preserves the %s result without a deadline cancellation",
+				async (_name, count, outputTokens) => {
+					vi.useFakeTimers()
+					const warn = vi.spyOn(console, "warn").mockImplementation(() => {})
+					try {
+						const stream = startFinalCount(() => count())
+						await vi.advanceTimersByTimeAsync(0)
+						const source = handler["currentRequestCancellation"]!
+						expect(await stream).toContainEqual(expect.objectContaining({ type: "usage", outputTokens }))
+						await vi.advanceTimersByTimeAsync(5_000)
+						expect(source.cancel).not.toHaveBeenCalled()
+						expect(warn).not.toHaveBeenCalledWith("Roo Code <Language Model API>: Token count timed out")
+					} finally {
+						warn.mockRestore()
+						vi.useRealTimers()
+					}
+				},
+			)
 		})
 
 		describe("leaked tool-call recovery during streaming", () => {
@@ -2463,7 +2558,41 @@ describe("VsCodeLmHandler", () => {
 			const result = await handler.countTokens(content)
 
 			expect(result).toBe(50)
-			expect(mockLanguageModelChat.countTokens).toHaveBeenCalledWith("Test content", mockCancellation.token)
+			expect(mockLanguageModelChat.countTokens).toHaveBeenCalledWith(
+				"Test content",
+				expect.objectContaining({ isCancellationRequested: false }),
+			)
+			expect(mockLanguageModelChat.countTokens).not.toHaveBeenCalledWith("Test content", mockCancellation.token)
+			expect(mockCancellation.cancel).not.toHaveBeenCalled()
+		})
+
+		it("bounds a stalled public token count and falls back to the length estimate", async () => {
+			vi.useFakeTimers()
+			const warn = vi.spyOn(console, "warn").mockImplementation(() => {})
+			handler["currentRequestCancellation"] = null
+			let finishCount!: (tokens: number) => void
+			const stalledCount = new Promise<number>((resolve) => {
+				finishCount = resolve
+			})
+			let timeoutToken: { isCancellationRequested: boolean } | undefined
+			mockLanguageModelChat.countTokens.mockImplementation((_text: unknown, token?: unknown) => {
+				timeoutToken = token as { isCancellationRequested: boolean }
+				return stalledCount
+			})
+
+			try {
+				const counting = handler.countTokens([{ type: "text", text: "123456" }])
+				await vi.advanceTimersByTimeAsync(4_999)
+				expect(timeoutToken!.isCancellationRequested).toBe(false)
+				await vi.advanceTimersByTimeAsync(1)
+				await expect(counting).resolves.toBe(2)
+				expect(timeoutToken!.isCancellationRequested).toBe(true)
+				expect(warn).toHaveBeenCalledWith("Roo Code <Language Model API>: Token count timed out")
+			} finally {
+				finishCount(999)
+				warn.mockRestore()
+				vi.useRealTimers()
+			}
 		})
 
 		it("should return 0 when no client is available", async () => {
