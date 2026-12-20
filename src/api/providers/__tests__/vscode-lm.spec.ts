@@ -38,6 +38,7 @@ vi.mock("vscode", () => {
 			onDidChangeConfiguration: vi.fn((_callback) => ({
 				dispose: vi.fn(),
 			})),
+			getConfiguration: () => ({ get: (_key: string, fallback: unknown) => fallback }),
 		},
 		CancellationTokenSource: vi.fn(() => ({
 			token: {
@@ -2463,7 +2464,9 @@ describe("VsCodeLmHandler", () => {
 			const result = await handler.countTokens(content)
 
 			expect(result).toBe(50)
-			expect(mockLanguageModelChat.countTokens).toHaveBeenCalledWith("Test content", mockCancellation.token)
+			const usedToken = mockLanguageModelChat.countTokens.mock.calls[0][1]
+			expect(usedToken).not.toBe(mockCancellation.token)
+			expect(mockCancellation.cancel).not.toHaveBeenCalled()
 		})
 
 		it("should return 0 when no client is available", async () => {

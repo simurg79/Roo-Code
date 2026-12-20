@@ -3,6 +3,7 @@ import * as vscode from "vscode"
 import { extractLeakedToolCalls, middleOutTruncate, VsCodeLmHandler } from "../vscode-lm"
 import { checkContextWindowExceededError } from "../../../core/context/context-management/context-error-handling"
 import { QuotingScanState } from "../vscode-lm-quoting"
+import type { ApiStreamChunk } from "../../transform/stream"
 
 vi.mock("vscode", () => {
 	class LanguageModelTextPart {
@@ -45,7 +46,10 @@ vi.mock("vscode", () => {
 		LanguageModelToolCallPart,
 		LanguageModelToolResultPart,
 		LanguageModelChatMessage,
-		workspace: { onDidChangeConfiguration: () => ({ dispose() {} }) },
+		workspace: {
+			onDidChangeConfiguration: () => ({ dispose() {} }),
+			getConfiguration: () => ({ get: (_key: string, fallback: unknown) => fallback }),
+		},
 		lm: { selectChatModels: async () => [] },
 		CancellationTokenSource: class {
 			token = { isCancellationRequested: false }
@@ -91,7 +95,10 @@ describe("compatibility acceptance and executable performance evidence", () => {
 		const failure = new Error("Token service unavailable")
 		handler["client"] = { countTokens: vi.fn().mockRejectedValue(failure) } as unknown as vscode.LanguageModelChat
 		try {
-			await expect(handler["countTokensStrict"](vscode.LanguageModelChatMessage.User("prompt"))).rejects.toThrow(
+			const token = { isCancellationRequested: false } as vscode.CancellationToken
+			await expect(
+				handler["countTokensStrict"](vscode.LanguageModelChatMessage.User("prompt"), token),
+			).rejects.toThrow(
 				"Roo Code <Language Model API>: Could not measure request size. The request was not sent.",
 			)
 			expect(console.warn).toHaveBeenCalledExactlyOnceWith(
@@ -275,12 +282,18 @@ describe("compatibility acceptance and executable performance evidence", () => {
 			}),
 		}
 		handler["client"] = client as unknown as vscode.LanguageModelChat
+		const chunks: ApiStreamChunk[] = []
 		try {
-			for await (const chunk of handler.createMessage("", [], {
-				taskId: "cancel",
-				tools: [{ type: "function", function: { name: "tool", parameters: tools.get("tool") } }],
-			}))
-				expect(chunk.type).not.toBe("tool_call")
+			await expect(
+				(async () => {
+					for await (const chunk of handler.createMessage("", [], {
+						taskId: "cancel",
+						tools: [{ type: "function", function: { name: "tool", parameters: tools.get("tool") } }],
+					}))
+						chunks.push(chunk)
+				})(),
+			).rejects.toThrow("Request cancelled by user")
+			expect(chunks.some((chunk) => chunk.type === "tool_call")).toBe(false)
 		} finally {
 			handler.dispose()
 		}
