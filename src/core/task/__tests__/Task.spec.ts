@@ -16,7 +16,8 @@ import { processUserContentMentions } from "../../mentions/processUserContentMen
 import { MultiSearchReplaceDiffStrategy } from "../../diff/strategies/multi-search-replace"
 
 import type { ApiHandler } from "../../../api"
-import { VsCodeLmHandler } from "../../../api/providers/vscode-lm"
+import { VsCodeLmHandler, VsCodeLmTimeoutError } from "../../../api/providers/vscode-lm"
+import { checkContextWindowExceededError } from "../../context/context-management/context-error-handling"
 import { getCondenseAllowance } from "../../context-management"
 import * as contextManagement from "../../context-management"
 import * as condensation from "../../condense"
@@ -2550,6 +2551,89 @@ describe("Cline", () => {
 
 				// Restore mocks
 				consoleErrorSpy.mockRestore()
+			})
+
+			describe("VS Code LM timeout errors", () => {
+				const timeoutError = (phase: "send" | "stream idle") => new VsCodeLmTimeoutError(phase, 10)
+
+				afterEach(() => Task.resetGlobalApiRequestTime())
+
+				it.each([false, true])(
+					"retries a first-chunk timeout (autoApproval %s)",
+					async (autoApprovalEnabled) => {
+						mockProvider.getState = vi.fn().mockResolvedValue({ autoApprovalEnabled })
+						const task = new Task({
+							provider: mockProvider,
+							apiConfiguration: mockApiConfig,
+							startTask: false,
+						})
+						vi.spyOn(task as any, "getSystemPrompt").mockResolvedValue("system")
+						vi.spyOn(task, "say").mockResolvedValue(undefined)
+						const askSpy = vi
+							.spyOn(task, "ask")
+							.mockResolvedValue({ response: "yesButtonClicked" } as Awaited<ReturnType<Task["ask"]>>)
+						const backoffSpy = vi.spyOn(task as any, "backoffAndAnnounce").mockResolvedValue(undefined)
+						const error = timeoutError("send")
+						expect(checkContextWindowExceededError(error)).toBe(false)
+						const failingStream = {
+							[Symbol.asyncIterator]() {
+								return {
+									next: () => Promise.reject(error),
+								}
+							},
+						} as ReturnType<Task["api"]["createMessage"]>
+						const createSpy = vi
+							.spyOn(task.api, "createMessage")
+							.mockImplementationOnce(() => failingStream)
+							.mockImplementation(async function* () {
+								yield { type: "text", text: "ok" }
+							})
+						const chunks: unknown[] = []
+						for await (const chunk of task.attemptApiRequest(0, { skipProviderRateLimit: true })) {
+							chunks.push(chunk)
+						}
+						expect(createSpy).toHaveBeenCalledTimes(2)
+						expect(chunks).toEqual([{ type: "text", text: "ok" }])
+						if (autoApprovalEnabled) {
+							expect(backoffSpy).toHaveBeenCalledWith(0, error)
+						} else {
+							expect(askSpy).toHaveBeenCalledWith("api_req_failed", error.message)
+						}
+						task.dispose()
+					},
+				)
+
+				it("retries a mid-stream timeout as streaming_failed", async () => {
+					mockProvider.getState = vi.fn().mockResolvedValue({ autoApprovalEnabled: false })
+					const task = new Task({ provider: mockProvider, apiConfiguration: mockApiConfig, startTask: false })
+					vi.spyOn(task, "say").mockImplementation(async (type, text) => {
+						task.clineMessages.push({ ts: Date.now(), type: "say", say: type, text })
+						return undefined
+					})
+					vi.spyOn(task, "abortTask").mockResolvedValue(undefined)
+					vi.spyOn(task as any, "addToApiConversationHistory").mockResolvedValue(undefined)
+					vi.spyOn(task as any, "saveClineMessages").mockResolvedValue(true)
+					vi.spyOn(task.diffViewProvider, "reset").mockResolvedValue(undefined)
+					vi.spyOn(assistantMessage, "presentAssistantMessage").mockResolvedValue(undefined)
+					await task.waitForModeInitialization()
+					const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {})
+					const retryAttempts: number[] = []
+					vi.spyOn(task, "attemptApiRequest").mockImplementation(async function* (retryAttempt = 0) {
+						retryAttempts.push(retryAttempt)
+						if (retryAttempts.length === 1) {
+							yield { type: "text", text: "partial" }
+							throw timeoutError("stream idle")
+						}
+						task.abort = true
+						throw new Error("stop after retry")
+					})
+					await task.recursivelyMakeClineRequests([{ type: "text", text: "go" }]).catch(() => {})
+					expect(retryAttempts).toEqual([0, 1])
+					expect(errorSpy).toHaveBeenCalledWith(
+						expect.stringMatching(/Stream failed, will retry: .*timed out during the stream idle phase/),
+					)
+					task.dispose()
+				})
 			})
 		})
 
