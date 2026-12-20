@@ -20,6 +20,8 @@ import {
 
 import { CONTEXT_WINDOW_EXCEEDED_STATUS } from "../../core/context/context-management/context-error-handling"
 
+import { getApiRequestTimeout } from "./utils/timeout-config"
+
 import { QuotingScanState } from "./vscode-lm-quoting"
 import { reportedImageSupport } from "./vscode-lm-capabilities"
 
@@ -450,6 +452,92 @@ export function truncateToolResultsToFitWindow(
 	return { messages, remainingChars: total }
 }
 
+export type VsCodeLmTimeoutPhase = "input count" | "send" | "stream idle" | "output count"
+
+// Must not carry a status or words matched by checkContextWindowExceededError, so Task retries it.
+export class VsCodeLmTimeoutError extends Error {
+	constructor(
+		public readonly phase: VsCodeLmTimeoutPhase,
+		public readonly timeoutSeconds: number,
+	) {
+		super(
+			`Roo Code <Language Model API>: Request timed out during the ${phase} phase after ${timeoutSeconds} seconds. ` +
+				'Increase "API Request Timeout" in settings or set it to 0 to disable.',
+		)
+		this.name = "VsCodeLmTimeoutError"
+	}
+}
+
+interface RequestGuard {
+	source: vscode.CancellationTokenSource
+	timeoutMs: number | undefined
+	timedOut?: VsCodeLmTimeoutError
+}
+
+function createRequestGuard(source: vscode.CancellationTokenSource): RequestGuard {
+	return { source, timeoutMs: getApiRequestTimeout() }
+}
+
+/**
+ * Races a provider promise against a timer and the guard's cancellation token.
+ *
+ * 1. Settled: the provider promise settles first. Its result or error is passed through.
+ * 2. Timed out: `waitMs` elapses first. The guard records the timeout error, then cancels its
+ *    source, and the race rejects with that error.
+ * 3. Cancelled: the source is cancelled first. The race rejects with the recorded timeout error,
+ *    or with `CancellationError` when none was recorded.
+ *
+ * An undefined `waitMs` disables the timer only. The provider promise is never awaited again,
+ * and a late rejection from it is swallowed.
+ */
+function awaitWithDeadline<T>(
+	promise: Thenable<T>,
+	waitMs: number | undefined,
+	phase: VsCodeLmTimeoutPhase,
+	guard: RequestGuard,
+): Promise<T> {
+	const pending = Promise.resolve(promise)
+	pending.catch(() => {})
+	const token = guard.source.token
+	if (token.isCancellationRequested) {
+		return Promise.reject(guard.timedOut ?? new vscode.CancellationError())
+	}
+	return new Promise<T>((resolve, reject) => {
+		let timer: ReturnType<typeof setTimeout> | undefined
+		let subscription: vscode.Disposable | undefined
+		const settle = (action: () => void) => {
+			clearTimeout(timer)
+			subscription?.dispose()
+			action()
+		}
+		subscription = token.onCancellationRequested?.(() =>
+			settle(() => reject(guard.timedOut ?? new vscode.CancellationError())),
+		)
+		if (waitMs !== undefined) {
+			timer = setTimeout(
+				() => {
+					guard.timedOut ??= new VsCodeLmTimeoutError(phase, (guard.timeoutMs ?? 0) / 1000)
+					settle(() => reject(guard.timedOut))
+					guard.source.cancel()
+				},
+				Math.max(0, waitMs),
+			)
+		}
+		pending.then(
+			(value) => settle(() => resolve(value)),
+			(error) => settle(() => reject(error)),
+		)
+	})
+}
+
+function abandonIterator(iterator: AsyncIterator<unknown> | undefined): void {
+	try {
+		Promise.resolve(iterator?.return?.()).catch(() => {})
+	} catch {
+		// A dead provider iterator may throw synchronously; termination must not wait on it.
+	}
+}
+
 /**
  * Handles interaction with VS Code's Language Model API for chat-based operations.
  * This handler extends BaseProvider to provide VS Code LM specific functionality.
@@ -632,8 +720,9 @@ export class VsCodeLmHandler extends BaseProvider implements SingleCompletionHan
 					block.content.some((part) => part.type === "image")),
 		)
 		if (this.getModel().info.supportsImages === true && containsImages) {
-			const counted = await this.calculateTotalInputTokens(
-				convertToVsCodeLmMessages([{ role: "user", content }], { supportsImages: true }),
+			const messages = convertToVsCodeLmMessages([{ role: "user", content }], { supportsImages: true })
+			const counted = await this.boundedStandaloneCount((token) =>
+				this.calculateTotalInputTokens(messages, false, token),
 			)
 			return Math.max(counted, lengthEstimate)
 		}
@@ -648,13 +737,34 @@ export class VsCodeLmHandler extends BaseProvider implements SingleCompletionHan
 			}
 		}
 
-		return Math.max(await this.internalCountTokens(textContent), lengthEstimate)
+		const counted = await this.boundedStandaloneCount((token) => this.internalCountTokens(textContent, token))
+		return Math.max(counted, lengthEstimate)
+	}
+
+	// Uses its own source so a standalone timeout never cancels a live request.
+	private async boundedStandaloneCount(count: (token: vscode.CancellationToken) => Promise<number>): Promise<number> {
+		const source = new vscode.CancellationTokenSource()
+		const guard = createRequestGuard(source)
+		try {
+			return await awaitWithDeadline(count(source.token), guard.timeoutMs, "input count", guard)
+		} catch (error) {
+			if (error instanceof VsCodeLmTimeoutError || error instanceof vscode.CancellationError) {
+				console.warn("Roo Code <Language Model API>: Token counting did not finish:", error.message)
+				return 0
+			}
+			throw error
+		} finally {
+			source.dispose()
+		}
 	}
 
 	/**
 	 * Private implementation of token counting used internally by VsCodeLmHandler
 	 */
-	private async internalCountTokens(text: string | vscode.LanguageModelChatMessage): Promise<number> {
+	private async internalCountTokens(
+		text: string | vscode.LanguageModelChatMessage,
+		cancellationToken: vscode.CancellationToken,
+	): Promise<number> {
 		// Check for required dependencies
 		if (!this.client) {
 			console.warn("Roo Code <Language Model API>: No client available for token counting")
@@ -665,17 +775,6 @@ export class VsCodeLmHandler extends BaseProvider implements SingleCompletionHan
 		if (!text) {
 			console.debug("Roo Code <Language Model API>: Empty text provided for token counting")
 			return 0
-		}
-
-		// Create a temporary cancellation token if we don't have one (e.g., when called outside a request)
-		let cancellationToken: vscode.CancellationToken
-		let tempCancellation: vscode.CancellationTokenSource | null = null
-
-		if (this.currentRequestCancellation) {
-			cancellationToken = this.currentRequestCancellation.token
-		} else {
-			tempCancellation = new vscode.CancellationTokenSource()
-			cancellationToken = tempCancellation.token
 		}
 
 		try {
@@ -727,17 +826,13 @@ export class VsCodeLmHandler extends BaseProvider implements SingleCompletionHan
 			}
 
 			return 0 // Fallback to prevent stream interruption
-		} finally {
-			// Clean up temporary cancellation token
-			if (tempCancellation) {
-				tempCancellation.dispose()
-			}
 		}
 	}
 
-	private async countTokensStrict(message: vscode.LanguageModelChatMessage): Promise<number> {
-		const temporaryCancellation = this.currentRequestCancellation ? null : new vscode.CancellationTokenSource()
-		const cancellationToken = (this.currentRequestCancellation ?? temporaryCancellation!).token
+	private async countTokensStrict(
+		message: vscode.LanguageModelChatMessage,
+		cancellationToken: vscode.CancellationToken,
+	): Promise<number> {
 		try {
 			if (!this.client || cancellationToken.isCancellationRequested) throw new Error("Measurement unavailable")
 			const tokenCount = await this.client.countTokens(message, cancellationToken)
@@ -753,22 +848,50 @@ export class VsCodeLmHandler extends BaseProvider implements SingleCompletionHan
 		} catch (error) {
 			console.warn("Roo Code <Language Model API>: Request size measurement failed:", error)
 			throw new Error("Roo Code <Language Model API>: Could not measure request size. The request was not sent.")
-		} finally {
-			temporaryCancellation?.dispose()
 		}
 	}
 
 	private async calculateTotalInputTokens(
 		vsCodeLmMessages: vscode.LanguageModelChatMessage[],
-		strict = false,
+		strict: boolean,
+		cancellationToken: vscode.CancellationToken,
 	): Promise<number> {
 		const messageTokens: number[] = await Promise.all(
 			vsCodeLmMessages.map((message) =>
-				strict ? this.countTokensStrict(message) : this.internalCountTokens(message),
+				strict
+					? this.countTokensStrict(message, cancellationToken)
+					: this.internalCountTokens(message, cancellationToken),
 			),
 		)
 
 		return messageTokens.reduce((sum: number, tokens: number): number => sum + tokens, 0)
+	}
+
+	// `send` covers sendRequest plus the first chunk; later chunks each get a fresh idle timeout.
+	private async *boundedStream(
+		client: vscode.LanguageModelChat,
+		messages: vscode.LanguageModelChatMessage[],
+		options: vscode.LanguageModelChatRequestOptions,
+		guard: RequestGuard,
+		sendWaitMs: number | undefined,
+	): AsyncGenerator<unknown> {
+		let iterator: AsyncIterator<unknown> | undefined
+		let finished = false
+		try {
+			const firstChunk = (async () => {
+				const response = await client.sendRequest(messages, options, guard.source.token)
+				iterator = response.stream[Symbol.asyncIterator]()
+				return iterator.next()
+			})()
+			let next = await awaitWithDeadline(firstChunk, sendWaitMs, "send", guard)
+			while (!next.done) {
+				yield next.value
+				next = await awaitWithDeadline(iterator!.next(), guard.timeoutMs, "stream idle", guard)
+			}
+			finished = true
+		} finally {
+			if (!finished) abandonIterator(iterator)
+		}
 	}
 
 	private ensureCleanState(): void {
@@ -882,14 +1005,38 @@ export class VsCodeLmHandler extends BaseProvider implements SingleCompletionHan
 			}),
 		]
 
-		// Initialize cancellation token for the request
-		this.currentRequestCancellation = new vscode.CancellationTokenSource()
+		// Timers and races use this local source so a late event cannot cancel a later request.
+		const requestCancellation = new vscode.CancellationTokenSource()
+		this.currentRequestCancellation = requestCancellation
+		const guard = createRequestGuard(requestCancellation)
+		const preSendDeadline = guard.timeoutMs === undefined ? undefined : Date.now() + guard.timeoutMs
+		const preSendRemaining = () => (preSendDeadline === undefined ? undefined : preSendDeadline - Date.now())
+		const releaseRequest = () => {
+			if (this.currentRequestCancellation === requestCancellation) this.ensureCleanState()
+		}
+		// Our own cancel on timeout makes the provider reject with CancellationError; the timeout wins.
+		const abortErrorFor = (error: unknown): Error | undefined => {
+			if (guard.timedOut) return guard.timedOut
+			if (error instanceof vscode.CancellationError || requestCancellation.token.isCancellationRequested) {
+				return new Error("Roo Code <Language Model API>: Request cancelled by user")
+			}
+			return undefined
+		}
 
 		// Calculate input tokens before starting the stream
 		const modelInfo = this.getModel().info
 		let totalInputTokens: number
 		try {
-			totalInputTokens = await this.calculateTotalInputTokens(vsCodeLmMessages, modelInfo.supportsImages === true)
+			totalInputTokens = await awaitWithDeadline(
+				this.calculateTotalInputTokens(
+					vsCodeLmMessages,
+					modelInfo.supportsImages === true,
+					requestCancellation.token,
+				),
+				preSendRemaining(),
+				"input count",
+				guard,
+			)
 			if (
 				modelInfo.supportsImages === true &&
 				totalInputTokens >
@@ -904,8 +1051,9 @@ export class VsCodeLmHandler extends BaseProvider implements SingleCompletionHan
 				)
 			}
 		} catch (error) {
-			this.ensureCleanState()
-			throw error
+			const abortError = abortErrorFor(error)
+			releaseRequest()
+			throw abortError ?? error
 		}
 
 		// Accumulate the text and count at the end of the stream to reduce token counting overhead.
@@ -964,7 +1112,7 @@ export class VsCodeLmHandler extends BaseProvider implements SingleCompletionHan
 		}
 
 		const flushSalvage = (): ApiStreamChunk[] => {
-			if (this.currentRequestCancellation?.token.isCancellationRequested) {
+			if (requestCancellation.token.isCancellationRequested) {
 				salvageBuffer = undefined
 				salvageCarry = ""
 				return []
@@ -995,14 +1143,10 @@ export class VsCodeLmHandler extends BaseProvider implements SingleCompletionHan
 				tools: convertToVsCodeLmTools(metadata?.tools ?? []),
 			}
 
-			const response: vscode.LanguageModelChatResponse = await client.sendRequest(
-				vsCodeLmMessages,
-				requestOptions,
-				this.currentRequestCancellation.token,
-			)
+			const stream = this.boundedStream(client, vsCodeLmMessages, requestOptions, guard, preSendRemaining())
 
 			// Consume the stream and handle both text and tool call chunks
-			for await (const chunk of response.stream) {
+			for await (const chunk of stream) {
 				if (chunk instanceof vscode.LanguageModelTextPart) {
 					// Validate text part value
 					if (typeof chunk.value !== "string") {
@@ -1104,7 +1248,12 @@ export class VsCodeLmHandler extends BaseProvider implements SingleCompletionHan
 			yield* flushSalvage()
 
 			// Count tokens in the accumulated text after stream completion
-			const totalOutputTokens: number = await this.internalCountTokens(accumulatedText)
+			const totalOutputTokens: number = await awaitWithDeadline(
+				this.internalCountTokens(accumulatedText, requestCancellation.token),
+				guard.timeoutMs,
+				"output count",
+				guard,
+			)
 
 			// Report final usage after stream completion
 			yield {
@@ -1113,10 +1262,11 @@ export class VsCodeLmHandler extends BaseProvider implements SingleCompletionHan
 				outputTokens: totalOutputTokens,
 			}
 		} catch (error: unknown) {
-			this.ensureCleanState()
+			const abortError = abortErrorFor(error)
+			releaseRequest()
 
-			if (error instanceof vscode.CancellationError) {
-				throw new Error("Roo Code <Language Model API>: Request cancelled by user")
+			if (abortError) {
+				throw abortError
 			}
 
 			if (error instanceof Error) {
@@ -1241,25 +1391,32 @@ export class VsCodeLmHandler extends BaseProvider implements SingleCompletionHan
 	}
 
 	async completePrompt(prompt: string): Promise<string> {
+		const source = new vscode.CancellationTokenSource()
+		const guard = createRequestGuard(source)
 		try {
 			const client = await this.getClient()
-			const response = await client.sendRequest(
+			const stream = this.boundedStream(
+				client,
 				[vscode.LanguageModelChatMessage.User(sanitizeSurrogates(prompt))],
 				{},
-				new vscode.CancellationTokenSource().token,
+				guard,
+				guard.timeoutMs,
 			)
 			let result = ""
-			for await (const chunk of response.stream) {
+			for await (const chunk of stream) {
 				if (chunk instanceof vscode.LanguageModelTextPart) {
 					result += chunk.value
 				}
 			}
 			return result
 		} catch (error) {
-			if (error instanceof Error) {
-				throw new Error(`VSCode LM completion error: ${error.message}`)
+			const reported = guard.timedOut ?? error
+			if (reported instanceof Error) {
+				throw new Error(`VSCode LM completion error: ${reported.message}`)
 			}
-			throw error
+			throw reported
+		} finally {
+			source.dispose()
 		}
 	}
 }
