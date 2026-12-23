@@ -20,6 +20,7 @@ import { codeIndexLog } from "./code-index-log"
 import { ProviderPacerRegistry } from "./provider-pacer"
 import { classifyIndexingError } from "./shared/indexing-errors"
 import { formatProviderWaitMessage } from "./shared/provider-wait-message"
+import { resolveRecoveryStatus } from "./shared/recovery-status"
 import type { FailedFileStatus, FailedFileSummary } from "@roo-code/types"
 
 export class CodeIndexManager {
@@ -443,9 +444,8 @@ export class CodeIndexManager {
 					? "exhausted"
 					: failure.state,
 		}))
-		const representative = failedFiles.find((failure) => failure.state === "retrying") ?? failedFiles[0]
-		const failedFileSummary: FailedFileSummary | undefined = representative
-			? { ...representative, count: failedFiles.length }
+		const failedFileSummary: FailedFileSummary | undefined = failedFiles[0]
+			? { ...failedFiles[0], count: failedFiles.length }
 			: undefined
 		const stopped = this.servicesStopped || !this.isWorkspaceEnabled || !this.isFeatureEnabled
 		const providerWaits = this.providerPacerRegistry.providerWaits().map((wait) => ({
@@ -455,39 +455,37 @@ export class CodeIndexManager {
 			),
 		}))
 		const waiting = !stopped && this.providerPacerRegistry.hasWaitingRequests()
-		const incompleteFiles =
-			failedFiles.length > 0 ||
-			this.providerPacerRegistry.waitingPaths().length > 0 ||
-			(stopped && Object.keys(this._cacheManager?.getOpenFiles?.() ?? {}).length > 0)
-		const retrying = failedFiles.some((failure) => failure.state === "retrying")
 		const canShowRecovery = status?.systemStatus !== "Error" && status?.systemStatus !== "Stopping"
+		let recoveryState: IndexingState | undefined
 		let recoveryMessage = status?.message
 		if (canShowRecovery) {
-			if (waiting) {
-				recoveryMessage = formatProviderWaitMessage(providerWaits)
-			} else if (incompleteFiles) {
-				recoveryMessage = t(
-					stopped
-						? "embeddings:orchestrator.indexingStoppedPartial"
-						: retrying
-							? "embeddings:orchestrator.indexingFilesRetrying"
-							: "embeddings:orchestrator.indexingFilesFailed",
-				)
+			const stoppedWithWork =
+				stopped &&
+				(failedFiles.length > 0 ||
+					this.providerPacerRegistry.waitingPaths().length > 0 ||
+					Object.keys(this._cacheManager?.getOpenFiles?.() ?? {}).length > 0)
+			if (stoppedWithWork) {
+				recoveryState = "Standby"
+				recoveryMessage = t("embeddings:orchestrator.indexingStoppedPartial")
+			} else if (!stopped && (waiting || failedFiles.length > 0)) {
+				const pending =
+					waiting ||
+					!!this._orchestrator?.pendingWork ||
+					status?.systemStatus === "Indexing" ||
+					this.fileFailureRegistry.list().some((failure) => failure.state === "retrying")
+				const resolved = resolveRecoveryStatus({
+					failedCount: failedFiles.length,
+					pending,
+					waitingMessage: waiting ? formatProviderWaitMessage(providerWaits) : undefined,
+				})
+				// "Not built" (status rule 4) stays Standby; only pending work or a completed scan changes it.
+				recoveryState = status?.systemStatus === "Standby" && !pending ? "Standby" : resolved.state
+				recoveryMessage = resolved.message ?? (resolved.messageKey ? t(resolved.messageKey) : recoveryMessage)
 			}
 		}
 		return {
 			...status,
-			...(canShowRecovery && (incompleteFiles || waiting)
-				? {
-						systemStatus: (this.servicesStopped || !this.isWorkspaceEnabled || !this.isFeatureEnabled
-							? "Standby"
-							: waiting ||
-								  this._orchestrator?.isActive ||
-								  failedFiles.some((failure) => failure.state === "retrying")
-								? "Indexing"
-								: "Standby") as IndexingState,
-					}
-				: {}),
+			...(recoveryState ? { systemStatus: recoveryState } : {}),
 			...(this.parserFailed || this.startupFailureMessage
 				? {
 						systemStatus: "Error" as const,

@@ -422,7 +422,9 @@
 		"indexed": "인덱싱 완료",
 		"error": "인덱스 오류",
 		"status": "인덱스 상태",
-		"stopping": "인덱싱 중지 중..."
+		"stopping": "인덱싱 중지 중...",
+		"filesFailed_one": "파일 1개를 인덱싱할 수 없습니다",
+		"filesFailed_other": "파일 {{count}}개를 인덱싱할 수 없습니다"
 	},
 	"versionIndicator": {
 		"ariaLabel": "버전 {{version}} - 릴리스 노트를 보려면 클릭하세요"

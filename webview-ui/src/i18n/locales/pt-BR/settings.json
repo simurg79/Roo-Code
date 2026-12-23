@@ -155,14 +155,9 @@
 		},
 		"description": "Configure as configurações de indexação da base de código para habilitar a pesquisa semântica do seu projeto. <0>Saiba mais</0>",
 		"statusTitle": "Status",
-		"indexingFilesRetrying": "Arquivos com falhas de indexação: {{count}}. Tentando novamente {{path}}: {{reason}}",
-		"indexingFilesFailed": "Arquivos com falhas de indexação: {{count}}. Tentativas automáticas encerradas para {{path}}: {{reason}}",
+		"indexingFilesFailed": "Arquivos que não puderam ser indexados: {{count}}. Exemplo: {{path}}: {{reason}}",
 		"failedFileDetails": "Detalhes dos arquivos com falhas",
 		"failedFileReason": "Motivo",
-		"failedFileStates": {
-			"retrying": "Nova tentativa automática pendente",
-			"exhausted": "Tentativas automáticas encerradas"
-		},
 		"failedFileActivities": {
 			"read": "Ler arquivo",
 			"parse": "Analisar arquivo",

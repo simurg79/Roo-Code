@@ -24,7 +24,7 @@ import { FileIndexWriter } from "../file-completion"
 import { FileFailureRegistry, UNKNOWN_REVISION, type FileFailureActivity } from "../file-failure-registry"
 import { codeIndexLog } from "../code-index-log"
 import { ProviderPacerRegistry } from "../provider-pacer"
-import { readSource, SOURCE_MISSING } from "../shared/indexing-errors"
+import { describeFailure, readSource, SOURCE_MISSING } from "../shared/indexing-errors"
 
 export class DirectoryScanner implements IDirectoryScanner {
 	private readonly batchSegmentThreshold: number
@@ -122,14 +122,28 @@ export class DirectoryScanner implements IDirectoryScanner {
 					limit: MAX_LIST_FILES_LIMIT_CODE_INDEX,
 				})
 			}
+			// Listing omissions do not skip known failures or open records (spec 44).
+			const forcedRemovals = new Set<string>()
+			const workPaths = [
+				...this.failures.list().map((failure) => path.resolve(scanWorkspace, failure.path)),
+				...Object.keys(this.cacheManager.getOpenFiles()),
+			]
+			for (const filePath of workPaths) {
+				// Only incomplete listings need per-path checks: complete ones prove removal (spec 42).
+				if (!listedPaths || selectedPaths.has(filePath)) continue
+				if (
+					scannerExtensions.includes(path.extname(filePath).toLowerCase()) &&
+					isIndexDiscoveryPathEligible(filePath, discoveryContext, this.ignoreInstance)
+				)
+					selectedPaths.add(filePath)
+				else forcedRemovals.add(filePath)
+			}
 			const isRemoved = (filePath: string) =>
-				!selectedPaths.has(filePath) && (!listedPaths || listedPaths.has(filePath))
+				forcedRemovals.has(filePath) ||
+				(!selectedPaths.has(filePath) && (!listedPaths || listedPaths.has(filePath)))
 			// Discovery precedes dispatch so stopping during a read or parse still reports partial work.
 			for (const filePath of selectedPaths) incompleteFiles.add(filePath)
-			const trackedPaths = new Set([
-				...this.cacheManager.getTrackedPaths(),
-				...this.failures.list().map((failure) => path.resolve(scanWorkspace, failure.path)),
-			])
+			const trackedPaths = new Set([...this.cacheManager.getTrackedPaths(), ...workPaths])
 			for (const filePath of trackedPaths) {
 				if (isRemoved(filePath)) incompleteFiles.add(filePath)
 			}
@@ -160,7 +174,41 @@ export class DirectoryScanner implements IDirectoryScanner {
 			}
 			const dropSelected = (filePath: string) => {
 				selectedPaths.delete(filePath)
-				if (!trackedPaths.has(filePath)) incompleteFiles.delete(filePath)
+				if (trackedPaths.has(filePath)) forcedRemovals.add(filePath)
+				else incompleteFiles.delete(filePath)
+			}
+			// Confirmation only: one count, no embedding or write, no registry record (design Decision 11).
+			const confirmComplete = async (filePath: string, relativePath: string, hash: string, content: string) => {
+				const generation = this.cacheManager.getGeneration(filePath)
+				if (
+					generation === undefined ||
+					!this.qdrantClient ||
+					this.cacheManager.getHash(filePath) !== hash ||
+					this.cacheManager.getOpenFiles()[filePath] ||
+					this.writeGate.needsReconciliation(filePath)
+				)
+					return false
+				try {
+					const parsed = await this.codeParser.parseFile(filePath, { content, fileHash: hash, signal })
+					checkActive()
+					const expected = parsed.filter((block) => block.content.trim()).length
+					const store = this.qdrantClient
+					// Allow pacing, but no second request when the pacer reruns after a 429.
+					let issued = false
+					const counts = await this.pacers.get(store.rateLimitScope).run(relativePath, signal, async () => {
+						if (issued) throw new Error("Confirmation count is not retried")
+						issued = true
+						return store.countPointsForFile(filePath, generation)
+					})
+					checkActive()
+					if (counts.current !== expected || counts.other !== 0) return false
+				} catch (error) {
+					if (error instanceof ParserFatalError) throw error
+					checkActive()
+					return false
+				}
+				this.failures.clear(relativePath, hash)
+				return !this.failures.has(relativePath)
 			}
 			// A missing source falls into the removal phase; it is neither processed nor skipped.
 			const dropMissing = (filePath: string, relativePath: string) => {
@@ -194,7 +242,8 @@ export class DirectoryScanner implements IDirectoryScanner {
 					if (
 						this.cacheManager.getHash(filePath) === hash &&
 						!this.writeGate.needsReconciliation(filePath) &&
-						!this.failures.has(relativePath)
+						(!this.failures.has(relativePath) ||
+							(await confirmComplete(filePath, relativePath, hash, content)))
 					) {
 						incompleteFiles.delete(filePath)
 						skippedCount++
@@ -237,13 +286,17 @@ export class DirectoryScanner implements IDirectoryScanner {
 						!fileSignal.aborted &&
 						!(error instanceof Error && error.name === "AbortError")
 					) {
+						const { reason, causeCode } = describeFailure(error)
 						this.failures.record(
 							relativePath,
 							revision,
 							activity,
-							error instanceof Error ? error.message : String(error),
+							reason,
 							1,
 							"exhausted",
+							undefined,
+							undefined,
+							causeCode,
 						)
 					}
 					if (fileSignal.aborted && !signal.aborted) return

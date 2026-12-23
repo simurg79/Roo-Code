@@ -171,9 +171,34 @@ describe("CacheManager", () => {
 		expect(safeWriteJson).toHaveBeenCalledWith(cachePath.fsPath, {
 			version: 2,
 			fileHashes: { "file.ts": "current" },
+			fileGenerations: {},
 			openFiles: {},
 			generationWatermark: undefined,
 		})
+	})
+
+	it("T52 keeps version 2 while storing the verified generation beside the hash", async () => {
+		cache.completeFile("file.ts", "current", 7)
+		await cache.flush()
+		expect(persisted).toMatchObject({
+			version: 2,
+			fileHashes: { "file.ts": "current" },
+			fileGenerations: { "file.ts": 7 },
+		})
+		const reloaded = freshCache()
+		await reloaded.initialize()
+		expect(reloaded.getGeneration("file.ts")).toBe(7)
+		await reloaded.invalidateFile("file.ts")
+		expect(reloaded.getGeneration("file.ts")).toBeUndefined()
+	})
+
+	it("T52 loads a version 2 cache without fileGenerations as unconfirmable", async () => {
+		persisted = { version: 2, fileHashes: { "file.ts": "current" }, openFiles: {} }
+		const reloaded = freshCache()
+		await reloaded.initialize()
+		expect(reloaded.loadSucceeded).toBe(true)
+		expect(reloaded.getHash("file.ts")).toBe("current")
+		expect(reloaded.getGeneration("file.ts")).toBeUndefined()
 	})
 
 	it("tracks completed and open files until removal completes without enumerating paths", async () => {
@@ -200,7 +225,13 @@ describe("CacheManager", () => {
 		await cache.invalidateFile("open.ts")
 		await cache.clearCacheFile()
 		expect(cache.generationWatermark).toBe(4096)
-		expect(persisted).toEqual({ version: 2, fileHashes: {}, openFiles: {}, generationWatermark: 4096 })
+		expect(persisted).toEqual({
+			version: 2,
+			fileHashes: {},
+			fileGenerations: {},
+			openFiles: {},
+			generationWatermark: 4096,
+		})
 		const reloaded = freshCache()
 		await reloaded.initialize()
 		expect(reloaded.generationWatermark).toBe(4096)

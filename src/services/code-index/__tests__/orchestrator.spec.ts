@@ -201,29 +201,67 @@ describe("CodeIndexOrchestrator lifecycle", () => {
 		}
 	})
 
-	it("returns to Indexed when all failed files recover without a new scan", async () => {
+	it("T50 exhausted failures end Indexed with a warning and the marker set; clearing drops the warning", async () => {
 		failures.renew("bad.ts", "revision")
 		failures.record("bad.ts", "revision", "read", "read failed", 1, "exhausted")
 		await orchestrator.startIndexing()
-		expect(state.state).toBe("Standby")
+		expect(state.state).toBe("Indexed")
+		expect(state.setSystemState).toHaveBeenLastCalledWith(
+			"Indexed",
+			"embeddings:orchestrator.indexingFilesFailed",
+			"scan-end",
+		)
+		expect(store.markIndexingComplete).toHaveBeenCalledOnce()
+		failures.clear("bad.ts", "revision")
+		await drain()
+		expect(store.markIndexingComplete).toHaveBeenCalledOnce()
+		expect(state.setSystemState).toHaveBeenLastCalledWith(
+			"Indexed",
+			"embeddings:orchestrator.fileWatcherStarted",
+			"changed-file-batch",
+		)
+		expect(scanner.scanDirectory).toHaveBeenCalledOnce()
+	})
+
+	it("T48 a retrying entry that outlives the scan keeps Indexing, then completes when it clears", async () => {
+		failures.renew("bad.ts", "revision")
+		failures.record("bad.ts", "revision", "verify", "fetch failed", 1, "retrying")
+		await orchestrator.startIndexing()
+		expect(state.state).toBe("Indexing")
 		expect(store.markIndexingComplete).not.toHaveBeenCalled()
 		const completion = deferred()
 		store.markIndexingComplete.mockReturnValue(completion.promise)
 		failures.clear("bad.ts", "revision")
 		await drain()
 		expect(store.markIndexingComplete).toHaveBeenCalledOnce()
-		expect(state.state).toBe("Standby")
+		expect(state.state).toBe("Indexing")
 		completion.resolve()
 		await drain()
 		expect(state.state).toBe("Indexed")
 		expect(scanner.scanDirectory).toHaveBeenCalledOnce()
 	})
 
+	it("T48 a retrying entry that exhausts after scan end ends Indexed with the warning", async () => {
+		failures.renew("bad.ts", "revision")
+		failures.record("bad.ts", "revision", "verify", "fetch failed", 1, "retrying")
+		await orchestrator.startIndexing()
+		expect(state.state).toBe("Indexing")
+		failures.record("bad.ts", "revision", "verify", "fetch failed", 3, "exhausted")
+		await drain()
+		expect(state.state).toBe("Indexed")
+		expect(state.setSystemState).toHaveBeenLastCalledWith(
+			"Indexed",
+			"embeddings:orchestrator.indexingFilesFailed",
+			"changed-file-batch",
+		)
+		expect(store.markIndexingComplete).toHaveBeenCalledOnce()
+	})
+
 	it.each(["stop", "parser", "superseded", "batch"])(
 		"does not issue recovery completion after queued work becomes %s",
 		async (ending) => {
 			failures.renew("bad.ts", "revision")
-			failures.record("bad.ts", "revision", "read", "read failed", 1, "exhausted")
+			failures.record("bad.ts", "revision", "read", "read failed", 1, "retrying")
 			await orchestrator.startIndexing()
 			const queued = deferred()
 			gate.run.mockImplementation(async (_signal: AbortSignal, write: () => Promise<void>) => {
@@ -250,7 +288,7 @@ describe("CodeIndexOrchestrator lifecycle", () => {
 
 	it.each(["stop", "superseded", "failure"])("handles pending recovery completion on %s", async (ending) => {
 		failures.renew("bad.ts", "revision")
-		failures.record("bad.ts", "revision", "read", "read failed", 1, "exhausted")
+		failures.record("bad.ts", "revision", "read", "read failed", 1, "retrying")
 		await orchestrator.startIndexing()
 		const completion = deferred()
 		store.markIndexingComplete.mockReturnValue(completion.promise)
@@ -280,17 +318,17 @@ describe("CodeIndexOrchestrator lifecycle", () => {
 		expect(state.setSystemState).not.toHaveBeenCalled()
 	})
 
-	it("distinguishes active retries, exhausted failures and a user stop", async () => {
+	it("distinguishes pending retries, exhausted failures and a user stop without naming retries", async () => {
 		await orchestrator.startIndexing()
 		failures.renew("bad.ts", "revision")
 		failures.record("bad.ts", "revision", "embed", "failed", 1, "retrying")
 		expect(state.getCurrentStatus()).toMatchObject({
 			systemStatus: "Indexing",
-			message: "embeddings:orchestrator.indexingFilesRetrying",
+			message: "embeddings:orchestrator.indexingFilesFailed",
 		})
 		failures.record("bad.ts", "revision", "embed", "failed", 3, "exhausted")
 		expect(state.getCurrentStatus()).toMatchObject({
-			systemStatus: "Standby",
+			systemStatus: "Indexed",
 			message: "embeddings:orchestrator.indexingFilesFailed",
 		})
 		watcher.isProcessing = true
@@ -351,7 +389,7 @@ describe("CodeIndexOrchestrator lifecycle", () => {
 	})
 
 	it.each(["batch error", "incomplete file", "missing blocks"])(
-		"does not complete a scan with %s",
+		"T50 completes a scan with %s and an exhausted entry as Indexed with the warning",
 		async (reason) => {
 			scanner.scanDirectory.mockImplementation(
 				async (_directory: string, onError: any, onIndexed: any, onParsed: any) => {
@@ -370,17 +408,18 @@ describe("CodeIndexOrchestrator lifecycle", () => {
 				},
 			)
 			await orchestrator.startIndexing()
-			expect(store.markIndexingComplete).not.toHaveBeenCalled()
-			expect(state.state).toBe("Standby")
+			expect(store.markIndexingComplete).toHaveBeenCalledOnce()
+			expect(state.state).toBe("Indexed")
 			expect(state.setSystemState).toHaveBeenLastCalledWith(
-				"Standby",
+				"Indexed",
 				"embeddings:orchestrator.indexingFilesFailed",
 				"scan-end",
 			)
+			expect(state.setSystemState.mock.calls.some(([next]: string[]) => next === "Standby")).toBe(false)
 		},
 	)
 
-	it("queue progress never declares a failed watcher batch Indexed", async () => {
+	it("a failed watcher batch is never declared Indexed without its warning", async () => {
 		await orchestrator.startIndexing()
 		state.setSystemState.mockClear()
 		watcher.onDidStartBatchProcessing.mock.calls[0][0](["bad.ts"])
@@ -389,8 +428,10 @@ describe("CodeIndexOrchestrator lifecycle", () => {
 		failures.renew("bad.ts", "revision")
 		failures.record("bad.ts", "revision", "read", "read failed", 1, "exhausted")
 		watcher.onDidFinishBatchProcessing.mock.calls[0][0]({ processedFiles: [{ path: "bad.ts", status: "error" }] })
-		expect(state.state).toBe("Standby")
-		expect(state.setSystemState.mock.calls.some(([next]: string[]) => next === "Indexed")).toBe(false)
+		expect(state.state).toBe("Indexed")
+		const indexedCalls = state.setSystemState.mock.calls.filter(([next]: string[]) => next === "Indexed")
+		expect(indexedCalls.length).toBeGreaterThan(0)
+		for (const [, message] of indexedCalls) expect(message).toBe("embeddings:orchestrator.indexingFilesFailed")
 	})
 
 	it("reports partial when cancellation interrupts a watcher before durable invalidation", async () => {

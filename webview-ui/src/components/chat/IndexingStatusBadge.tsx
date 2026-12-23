@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useMemo } from "react"
-import { Database } from "lucide-react"
+import { Database, TriangleAlert } from "lucide-react"
 
 import type { IndexingStatus, IndexingStatusUpdateMessage } from "@roo-code/types"
 
@@ -56,7 +56,9 @@ export const IndexingStatusBadge: React.FC<IndexingStatusBadgeProps> = ({ classN
 		[indexingStatus.processedItems, indexingStatus.totalItems],
 	)
 
-	const tooltipText = useMemo(() => {
+	const failedCount = indexingStatus.failedFileSummary?.count ?? indexingStatus.failedFiles?.length ?? 0
+
+	const stateText = useMemo(() => {
 		switch (indexingStatus.systemStatus) {
 			case "Standby":
 				return t("chat:indexingStatus.ready")
@@ -72,6 +74,9 @@ export const IndexingStatusBadge: React.FC<IndexingStatusBadgeProps> = ({ classN
 				return t("chat:indexingStatus.status")
 		}
 	}, [indexingStatus.systemStatus, progressPercentage, t])
+
+	const tooltipText =
+		failedCount > 0 ? `${stateText} · ${t("chat:indexingStatus.filesFailed", { count: failedCount })}` : stateText
 
 	const statusColorClass = useMemo(() => {
 		const statusColors = {
@@ -107,6 +112,14 @@ export const IndexingStatusBadge: React.FC<IndexingStatusBadgeProps> = ({ classN
 								statusColorClass,
 							)}
 						/>
+						{/* Only the tooltip, label and popover can fit a legible count. */}
+						{failedCount > 0 && (
+							<TriangleAlert
+								data-testid="indexing-failed-files-warning"
+								aria-hidden="true"
+								className="absolute -bottom-0.5 -right-0.5 w-2.5 h-2.5 text-vscode-editorWarning-foreground"
+							/>
+						)}
 					</Button>
 				</PopoverTrigger>
 			</StandardTooltip>

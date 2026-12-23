@@ -428,7 +428,9 @@
 		"indexed": "Terindeks",
 		"error": "Error indeks",
 		"status": "Status indeks",
-		"stopping": "Menghentikan pengindeksan..."
+		"stopping": "Menghentikan pengindeksan...",
+		"filesFailed_one": "1 file tidak dapat diindeks",
+		"filesFailed_other": "{{count}} file tidak dapat diindeks"
 	},
 	"versionIndicator": {
 		"ariaLabel": "Versi {{version}} - Klik untuk melihat catatan rilis"

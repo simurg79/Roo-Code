@@ -336,8 +336,12 @@ describe("CodeIndexManager - handleSettingsChange regression", () => {
 			},
 		)
 
-		it("returns the active scan's startup result without rebuilding or stopping it", async () => {
+		it("T53 a Start that joins the active scan does not rebuild, stop, or renew its budget", async () => {
 			const internal = prepare()
+			const registry = manager.fileFailureRegistry
+			registry.renew("bad.ts", "revision")
+			registry.record("bad.ts", "revision", "embed", "failed", 3, "exhausted")
+			const resetBudgets = vi.spyOn(registry, "resetAllBudgets")
 			internal._stateManager.getCurrentStatus.mockReturnValue({ systemStatus: "Indexing" })
 			const startupResult = Promise.resolve()
 			const active = {
@@ -352,6 +356,8 @@ describe("CodeIndexManager - handleSettingsChange regression", () => {
 			expect(manager.startIndexing()).toBe(startupResult)
 			expect(manager.startIndexing()).toBe(startupResult)
 			await startupResult
+			expect(resetBudgets).not.toHaveBeenCalled()
+			expect(registry.isExhausted("bad.ts", "revision", "embed")).toBe(true)
 			expect(recreate).not.toHaveBeenCalled()
 			expect(active.stopWatcher).not.toHaveBeenCalled()
 			expect(active.startIndexing).not.toHaveBeenCalled()
@@ -409,19 +415,25 @@ describe("CodeIndexManager - handleSettingsChange regression", () => {
 		})
 
 		it.each([
-			["retrying", false, "Indexing", "indexingFilesRetrying"],
-			["exhausted", false, "Standby", "indexingFilesFailed"],
-			["retrying", true, "Standby", "indexingStoppedPartial"],
-		] as const)("shows %s failures with stopped=%s distinctly", (failureState, stopped, systemStatus, message) => {
-			const internal = prepare()
-			internal.servicesStopped = stopped
-			manager.fileFailureRegistry.renew("bad.ts", "revision")
-			manager.fileFailureRegistry.record("bad.ts", "revision", "embed", "failed", 1, failureState)
-			expect(manager.getCurrentStatus()).toMatchObject({
-				systemStatus,
-				message: expect.stringContaining(message),
-			})
-		})
+			["retrying", false, "Standby", "Indexing", "indexingFilesFailed"],
+			["exhausted", false, "Standby", "Standby", "indexingFilesFailed"],
+			["exhausted", false, "Indexed", "Indexed", "indexingFilesFailed"],
+			["retrying", false, "Indexed", "Indexing", "indexingFilesFailed"],
+			["retrying", true, "Standby", "Standby", "indexingStoppedPartial"],
+		] as const)(
+			"T50 shows %s failures with stopped=%s over %s as %s",
+			(failureState, stopped, baseStatus, systemStatus, message) => {
+				const internal = prepare()
+				internal.servicesStopped = stopped
+				internal._stateManager.getCurrentStatus.mockReturnValue({ systemStatus: baseStatus, message: "base" })
+				manager.fileFailureRegistry.renew("bad.ts", "revision")
+				manager.fileFailureRegistry.record("bad.ts", "revision", "embed", "failed", 1, failureState)
+				expect(manager.getCurrentStatus()).toMatchObject({
+					systemStatus,
+					message: expect.stringContaining(message),
+				})
+			},
+		)
 
 		it("shares startup while rebuilding and resolves before a delayed scan", async () => {
 			const internal = prepare()
@@ -512,28 +524,61 @@ describe("CodeIndexManager - handleSettingsChange regression", () => {
 			},
 		)
 
-		it("retains details and budgets across automatic recreation, renewing only on explicit start", async () => {
-			const internal = prepare()
-			const registry = manager.fileFailureRegistry
-			registry.renew("bad.ts", "revision")
-			registry.record("bad.ts", "revision", "embed", "configured-secret failed", 3, "exhausted")
-			const replacement = { startIndexing: vi.fn(), stopWatcher: vi.fn() }
-			vi.spyOn(internal, "_recreateServices").mockImplementation(async () => {
-				internal._orchestrator = replacement
-			})
-			internal._configManager.loadConfiguration = vi.fn().mockResolvedValue({ requiresRestart: true })
-			await manager.handleSettingsChange()
-			expect(registry.isExhausted("bad.ts", "revision", "embed")).toBe(true)
-			await manager.startIndexing()
-			expect(manager.fileFailureRegistry).toBe(registry)
-			expect(registry.isExhausted("bad.ts", "revision", "embed")).toBe(false)
-			expect(manager.getCurrentStatus().failedFileSummary).toEqual({
-				count: 1,
-				path: "bad.ts",
-				activity: "embed",
-				reason: "[REDACTED] failed",
-				state: "exhausted",
-			})
+		it("T53 an explicit Start permits one fresh bounded attempt and preserves its warning", async () => {
+			vi.useFakeTimers()
+			try {
+				const internal = prepare()
+				const registry = manager.fileFailureRegistry
+				const writer = new FileIndexWriter(
+					{} as any,
+					{ rateLimitScope: "qdrant:manager-test" } as any,
+					internal.writeGate,
+					{} as any,
+					testWorkspacePath,
+					registry,
+				)
+				const request = vi
+					.fn()
+					.mockRejectedValue(Object.assign(new Error("configured-secret failed"), { status: 503 }))
+				let attempt: Promise<unknown> | undefined
+				const replacement = {
+					startIndexing: vi.fn(() => {
+						attempt = writer
+							.retryTransient(request, {
+								signal: new AbortController().signal,
+								activity: "embed",
+								file: path.join(testWorkspacePath, "bad.ts"),
+								revision: "revision",
+							})
+							.catch((error: unknown) => error)
+						return attempt
+					}),
+					stopWatcher: vi.fn(),
+				}
+				vi.spyOn(internal, "_recreateServices").mockImplementation(async () => {
+					internal._orchestrator = replacement
+				})
+				registry.renew("bad.ts", "revision")
+				registry.getRetryBudget("bad.ts", "revision", "embed").retriesUsed = 2
+				registry.record("bad.ts", "revision", "embed", "configured-secret failed", 3, "exhausted")
+				internal._configManager.loadConfiguration = vi.fn().mockResolvedValue({ requiresRestart: true })
+				await manager.handleSettingsChange()
+				await attempt
+				expect(request).not.toHaveBeenCalled()
+
+				await manager.startIndexing()
+				expect(manager.getCurrentStatus().failedFileSummary).toMatchObject({
+					count: 1,
+					path: "bad.ts",
+					reason: "[REDACTED] failed",
+				})
+				await vi.advanceTimersByTimeAsync(60_000)
+				await attempt
+				expect(request).toHaveBeenCalledTimes(3)
+				expect(registry.get("bad.ts")).toMatchObject({ attempt: 3, state: "exhausted" })
+			} finally {
+				vi.useRealTimers()
+			}
 		})
 
 		it("redacts primary failure messages as well as file details", () => {

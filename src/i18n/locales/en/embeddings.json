@@ -77,7 +77,6 @@
 		"indexingStopping": "Stopping indexing...",
 		"indexingStopped": "Indexing stopped by user.",
 		"indexingStoppedPartial": "Indexing stopped. Partial index data preserved.",
-		"indexingFilesRetrying": "Retrying failed files. Partial index available.",
-		"indexingFilesFailed": "File failures remain. No automatic retries pending. Partial index available."
+		"indexingFilesFailed": "Some files could not be indexed. Partial index available."
 	}
 }

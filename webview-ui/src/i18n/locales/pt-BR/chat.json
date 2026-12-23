@@ -422,7 +422,9 @@
 		"indexed": "Indexado",
 		"error": "Erro do índice",
 		"status": "Status do índice",
-		"stopping": "Parando a indexação..."
+		"stopping": "Parando a indexação...",
+		"filesFailed_one": "1 arquivo não pôde ser indexado",
+		"filesFailed_other": "{{count}} arquivos não puderam ser indexados"
 	},
 	"versionIndicator": {
 		"ariaLabel": "Versão {{version}} - Clique para ver as notas de lançamento"

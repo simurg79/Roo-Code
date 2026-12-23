@@ -113,6 +113,8 @@ describe("DirectoryScanner", () => {
 			invalidateFile: vi.fn().mockResolvedValue(undefined),
 			completeFile: vi.fn(),
 			completeRemoval: vi.fn(),
+			getOpenFiles: vi.fn().mockReturnValue({}),
+			getGeneration: vi.fn().mockReturnValue(undefined),
 		}
 		mockIgnoreInstance = {
 			ignores: vi.fn().mockReturnValue(false),
@@ -170,6 +172,13 @@ describe("DirectoryScanner", () => {
 	})
 
 	describe("scanDirectory", () => {
+		it("T57 requests a recursive listing with a 200,000-entry limit", async () => {
+			const { listFiles } = await import("../../../glob/list-files")
+			vi.mocked(listFiles).mockResolvedValue([[], false, []])
+			await scanner.scanDirectory(workspaceRoot)
+			expect(listFiles).toHaveBeenCalledExactlyOnceWith(workspaceRoot, true, 200_000, expect.any(Object))
+		})
+
 		it("should skip files larger than MAX_FILE_SIZE_BYTES", async () => {
 			const { listFiles } = await import("../../../glob/list-files")
 			vi.mocked(listFiles).mockResolvedValue([["test/file1.js"], false])

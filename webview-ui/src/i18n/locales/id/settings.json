@@ -155,14 +155,9 @@
 		},
 		"description": "Konfigurasi pengaturan pengindeksan codebase untuk mengaktifkan pencarian semantik proyek kamu. <0>Pelajari lebih lanjut</0>",
 		"statusTitle": "Status",
-		"indexingFilesRetrying": "File dengan kegagalan pengindeksan: {{count}}. Mencoba ulang {{path}}: {{reason}}",
-		"indexingFilesFailed": "File dengan kegagalan pengindeksan: {{count}}. Percobaan ulang otomatis berakhir untuk {{path}}: {{reason}}",
+		"indexingFilesFailed": "File yang tidak dapat diindeks: {{count}}. Contoh: {{path}}: {{reason}}",
 		"failedFileDetails": "Detail file yang gagal",
 		"failedFileReason": "Alasan",
-		"failedFileStates": {
-			"retrying": "Percobaan ulang otomatis tertunda",
-			"exhausted": "Percobaan ulang otomatis berakhir"
-		},
 		"failedFileActivities": {
 			"read": "Membaca file",
 			"parse": "Mengurai file",

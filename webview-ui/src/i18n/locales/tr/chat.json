@@ -423,7 +423,9 @@
 		"indexed": "İndekslendi",
 		"error": "İndeks hatası",
 		"status": "İndeks durumu",
-		"stopping": "İndeksleme durduruluyor..."
+		"stopping": "İndeksleme durduruluyor...",
+		"filesFailed_one": "1 dosya dizinlenemedi",
+		"filesFailed_other": "{{count}} dosya dizinlenemedi"
 	},
 	"versionIndicator": {
 		"ariaLabel": "Sürüm {{version}} - Sürüm notlarını görüntülemek için tıklayın"

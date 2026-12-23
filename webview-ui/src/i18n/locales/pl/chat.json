@@ -422,7 +422,11 @@
 		"indexed": "Zaindeksowane",
 		"error": "Błąd indeksu",
 		"status": "Status indeksu",
-		"stopping": "Zatrzymywanie indeksowania..."
+		"stopping": "Zatrzymywanie indeksowania...",
+		"filesFailed_one": "Nie udało się zindeksować {{count}} pliku",
+		"filesFailed_few": "Nie udało się zindeksować {{count}} plików",
+		"filesFailed_many": "Nie udało się zindeksować {{count}} plików",
+		"filesFailed_other": "Nie udało się zindeksować plików: {{count}}"
 	},
 	"versionIndicator": {
 		"ariaLabel": "Wersja {{version}} - Kliknij, aby wyświetlić informacje o wydaniu"

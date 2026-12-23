@@ -155,14 +155,9 @@
 		},
 		"description": "프로젝트의 시맨틱 검색을 활성화하기 위한 코드베이스 인덱싱 설정을 구성합니다. <0>자세히 알아보기</0>",
 		"statusTitle": "상태",
-		"indexingFilesRetrying": "인덱싱에 실패한 파일: {{count}}. {{path}} 재시도 중: {{reason}}",
-		"indexingFilesFailed": "인덱싱에 실패한 파일: {{count}}. {{path}}의 자동 재시도가 종료됨: {{reason}}",
+		"indexingFilesFailed": "인덱싱할 수 없는 파일: {{count}}. 예: {{path}}: {{reason}}",
 		"failedFileDetails": "실패한 파일 세부 정보",
 		"failedFileReason": "이유",
-		"failedFileStates": {
-			"retrying": "자동 재시도 대기 중",
-			"exhausted": "자동 재시도 종료됨"
-		},
 		"failedFileActivities": {
 			"read": "파일 읽기",
 			"parse": "파일 구문 분석",

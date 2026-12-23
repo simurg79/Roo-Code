@@ -5,6 +5,12 @@ import { vscode } from "@src/utils/vscode"
 
 import { IndexingStatusBadge } from "../IndexingStatusBadge"
 
+// Same single-React shim as CodeIndexPopover.file-recovery.spec.tsx; without it every render fails at base too.
+vi.mock("react", async () => {
+	const { createRequire } = await import("node:module")
+	return createRequire(import.meta.url)("react")
+})
+
 vi.mock("@/i18n/setup", () => ({
 	__esModule: true,
 	default: {
@@ -88,6 +94,9 @@ vi.mock("@/i18n/TranslationContext", () => ({
 				"indexingStatus.tooltip.error": "An error occurred during indexing",
 				"indexingStatus.tooltip.indexed": "Codebase has been successfully indexed",
 				"indexingStatus.tooltip.clickToSettings": "Click to open indexing settings",
+				"indexingStatus.stopping": "Stopping indexing...",
+				"indexingStatus.filesFailed":
+					params?.count === 1 ? "1 file could not be indexed" : `${params?.count} files could not be indexed`,
 			}
 			return translations[cleanKey] || cleanKey
 		},
@@ -215,6 +224,68 @@ describe("IndexingStatusBadge", () => {
 		await waitFor(() => {
 			const button = screen.getByRole("button")
 			expect(button).toHaveAttribute("aria-label", "Indexed")
+		})
+	})
+
+	describe("T55 failed-file warning", () => {
+		const send = (values: Record<string, unknown>) =>
+			act(() => {
+				window.dispatchEvent(
+					new MessageEvent("message", {
+						data: {
+							type: "indexingStatusUpdate",
+							values: { processedItems: 0, totalItems: 0, currentItemUnit: "files", ...values },
+						},
+					}),
+				)
+			})
+		const stateText: Record<string, string> = {
+			Standby: "Index ready",
+			Indexing: "Indexing 0%",
+			Indexed: "Indexed",
+			Error: "Index error",
+			Stopping: "Stopping indexing...",
+		}
+
+		it.each(
+			Object.keys(stateText).flatMap((systemStatus) =>
+				(["retrying", "exhausted"] as const).map((state) => ({ systemStatus, state })),
+			),
+		)("marks $systemStatus with $state failures identically", async ({ systemStatus, state }) => {
+			renderComponent()
+			const failure = { path: "a.ts", activity: "embed", reason: "failed", state }
+			send({ systemStatus, failedFiles: [failure, failure], failedFileSummary: { ...failure, count: 2 } })
+			await waitFor(() => {
+				const button = screen.getByRole("button")
+				expect(button).toHaveAttribute(
+					"aria-label",
+					`${stateText[systemStatus]} · 2 files could not be indexed`,
+				)
+				expect(button.getAttribute("aria-label")).not.toMatch(/retr/i)
+			})
+			expect(screen.getByTestId("indexing-failed-files-warning")).toHaveClass(
+				"text-vscode-editorWarning-foreground",
+			)
+		})
+
+		it("uses the singular form and keeps the green Indexed dot", async () => {
+			renderComponent()
+			const failure = { path: "a.ts", activity: "verify", reason: "failed", state: "exhausted" }
+			send({ systemStatus: "Indexed", failedFiles: [failure] })
+			await waitFor(() =>
+				expect(screen.getByRole("button")).toHaveAttribute(
+					"aria-label",
+					"Indexed · 1 file could not be indexed",
+				),
+			)
+			expect(screen.getByRole("button").querySelector(".bg-green-500")).not.toBeNull()
+		})
+
+		it("shows no marker and the plain label without failures", async () => {
+			renderComponent()
+			send({ systemStatus: "Indexed", failedFiles: [] })
+			await waitFor(() => expect(screen.getByRole("button")).toHaveAttribute("aria-label", "Indexed"))
+			expect(screen.queryByTestId("indexing-failed-files-warning")).not.toBeInTheDocument()
 		})
 	})
 

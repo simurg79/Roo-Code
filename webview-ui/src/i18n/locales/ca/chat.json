@@ -422,7 +422,9 @@
 		"indexed": "Indexat",
 		"error": "Error d'índex",
 		"status": "Estat de l'índex",
-		"stopping": "Aturant la indexació..."
+		"stopping": "Aturant la indexació...",
+		"filesFailed_one": "1 fitxer no s'ha pogut indexar",
+		"filesFailed_other": "{{count}} fitxers no s'han pogut indexar"
 	},
 	"versionIndicator": {
 		"ariaLabel": "Versió {{version}} - Feu clic per veure les notes de llançament"

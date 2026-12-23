@@ -90,15 +90,21 @@ beforeEach(async () => {
 
 describe("CodeIndexPopover file recovery", () => {
 	it.each(systemStatuses.flatMap((status) => retryStates.map((state) => ({ status, state }))))(
-		"keeps $state failures and explicit retry alongside primary $status status",
+		"T55 shows the same retry-free warning for $state failures alongside primary $status status",
 		async ({ status, state }) => {
 			const { user } = await openPopover(makeStatus(status, state))
 			expect(screen.getByText(`Primary ${status} message`, { exact: false })).toBeVisible()
+			const warning = screen.getByTestId("code-index-failed-files-warning")
+			expect(warning).toHaveTextContent("6")
+			expect(warning.querySelector("svg")).not.toBeNull()
 			const summary = screen.getByRole("status")
-			expect(summary).toHaveTextContent("Files with indexing failures: 6.")
-			expect(summary).toHaveTextContent(failedFiles[1].path)
-			expect(summary).toHaveTextContent(failedFiles[1].reason)
-			expect(summary).toHaveTextContent(state === "retrying" ? "Retrying" : "Automatic retry ended")
+			expect(summary).toHaveTextContent(
+				`Files that could not be indexed: 6. Example: ${failedFiles[1].path}: ${failedFiles[1].reason}`,
+			)
+			// Check failed-file text only: Error messages such as parserFailed may mention retries.
+			expect(summary.textContent).not.toMatch(/retr/i)
+			const details = screen.getByText("Failed file details").closest("details")!
+			expect(details.textContent).not.toMatch(/retr/i)
 			const retryButton = screen.getByRole("button", { name: "Start Indexing" })
 			expect(retryButton).toBeVisible()
 			expect(retryButton).toBeEnabled()
@@ -115,7 +121,16 @@ describe("CodeIndexPopover file recovery", () => {
 		},
 	)
 
-	it("expands every failed path with its localized activity, reason and retry state, then collapses", async () => {
+	it("T55 keeps the green Indexed label with failures, never the ready label", async () => {
+		await openPopover(makeStatus("Indexed", "exhausted"))
+		const warning = screen.getByTestId("code-index-failed-files-warning")
+		const statusLine = warning.parentElement!
+		expect(statusLine).toHaveTextContent(englishSettings.codeIndex.indexingStatuses.indexed)
+		expect(statusLine).not.toHaveTextContent(englishSettings.codeIndex.indexingStatuses.standby)
+		expect(warning.previousElementSibling).toHaveClass("bg-green-500")
+	})
+
+	it("expands every failed path with its localized activity and reason, with no retry state, then collapses", async () => {
 		const { user } = await openPopover(makeStatus())
 		const disclosure = screen.getByText("Failed file details")
 		const details = disclosure.closest("details")!
@@ -129,8 +144,8 @@ describe("CodeIndexPopover file recovery", () => {
 			const row = within(rows[index])
 			expect(row.getByText(failedFile.path)).toBeVisible()
 			expect(row.getByText(englishSettings.codeIndex.failedFileActivities[failedFile.activity])).toBeVisible()
-			expect(row.getByText(englishSettings.codeIndex.failedFileStates[failedFile.state])).toBeVisible()
 			expect(row.getByText(`Reason: ${failedFile.reason}`)).toBeVisible()
+			expect(rows[index].textContent).not.toMatch(/retr/i)
 		}
 		await user.click(disclosure)
 		expect(details).not.toHaveAttribute("open")
@@ -148,7 +163,7 @@ describe("CodeIndexPopover file recovery", () => {
 		expect(screen.getByLabelText(englishSettings.codeIndex.workspaceToggleLabel)).toBeChecked()
 		expect(screen.getByLabelText(englishSettings.codeIndex.autoEnableDefaultLabel)).not.toBeChecked()
 		sendStatus(makeStatus("Standby", "exhausted"))
-		expect(screen.getByRole("status")).toHaveTextContent("Automatic retry ended")
+		expect(screen.getByRole("status")).toHaveTextContent("Files that could not be indexed: 6.")
 		expect(screen.getByText("Primary Standby message", { exact: false })).toBeVisible()
 	})
 
@@ -170,7 +185,7 @@ describe("CodeIndexPopover file recovery", () => {
 	it("updates and clears failures from parent snapshots", async () => {
 		const { rerender } = await openPopover(makeStatus())
 		rerender(popover(makeStatus("Error", "exhausted")))
-		expect(screen.getByRole("status")).toHaveTextContent("Automatic retry ended")
+		expect(screen.getByRole("status")).toHaveTextContent("Files that could not be indexed: 6.")
 		rerender(popover({ ...makeStatus("Indexed"), failedFiles: [], failedFileSummary: undefined }))
 		expect(screen.queryByRole("status")).not.toBeInTheDocument()
 		expect(screen.queryByText("Failed file details")).not.toBeInTheDocument()
@@ -216,7 +231,7 @@ describe("CodeIndexPopover file recovery", () => {
 		expect(screen.getByText(/Waiting for openai; indexing resumes automatically at/)).toBeVisible()
 		expect(screen.getByText("Waiting for qdrant; indexing resumes automatically")).toBeVisible()
 		for (const wait of providerWaits) expect(screen.getByText(wait.waitingFiles[0])).toBeVisible()
-		expect(screen.getByRole("status")).toHaveTextContent("Files with indexing failures: 6.")
+		expect(screen.getByRole("status")).toHaveTextContent("Files that could not be indexed: 6.")
 		expect(screen.getByRole("status")).not.toHaveTextContent("waiting-embed")
 		expect(screen.getByRole("button", { name: "Stop Indexing" })).toBeEnabled()
 		sendStatus({ ...makeStatus(), providerWaits: [], failedFiles: [], failedFileSummary: undefined })
@@ -249,6 +264,7 @@ describe("CodeIndexPopover file recovery", () => {
 	it.each(systemStatuses)("does not add failure UI to a clean %s status", async (status) => {
 		await openPopover({ ...makeStatus(status), failedFiles: [], failedFileSummary: undefined })
 		expect(screen.queryByRole("status")).not.toBeInTheDocument()
+		expect(screen.queryByTestId("code-index-failed-files-warning")).not.toBeInTheDocument()
 		expect(screen.queryByText("Failed file details")).not.toBeInTheDocument()
 		const retryButton = screen.queryByRole("button", { name: "Start Indexing" })
 		if (status === "Standby" || status === "Error") {

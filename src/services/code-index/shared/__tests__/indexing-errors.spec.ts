@@ -10,6 +10,8 @@ import {
 	isSourceMissing,
 	readSource,
 	SOURCE_MISSING,
+	describeFailure,
+	getIndexingErrorCauseCode,
 } from "../indexing-errors"
 import { formatEmbeddingError } from "../validation-helpers"
 import { CodeIndexOllamaEmbedder } from "../../embedders/ollama"
@@ -17,6 +19,24 @@ import { IndexingRetryError } from "../indexing-errors"
 
 vi.mock("../../../../i18n", () => ({ t: (key: string) => key }))
 vi.mock("../../../../shared/embeddingModels", () => ({ getModelQueryPrefix: () => undefined }))
+
+describe("T54 cause code", () => {
+	it("appends the first chain code to a generic message", () => {
+		const error = new TypeError("fetch failed", {
+			cause: Object.assign(new Error("socket"), { code: "ECONNRESET" }),
+		})
+		expect(getIndexingErrorCauseCode(error)).toBe("ECONNRESET")
+		expect(describeFailure(error)).toEqual({ reason: "fetch failed (ECONNRESET)", causeCode: "ECONNRESET" })
+	})
+
+	it("does not repeat a code already in the message and omits a missing code", () => {
+		expect(describeFailure(Object.assign(new Error("read ECONNRESET"), { code: "ECONNRESET" }))).toEqual({
+			reason: "read ECONNRESET",
+			causeCode: "ECONNRESET",
+		})
+		expect(describeFailure(new Error("plain"))).toEqual({ reason: "plain" })
+	})
+})
 
 describe("T44 isSourceMissing and readSource", () => {
 	const withCode = (code?: string) => Object.assign(new Error("x"), code ? { code } : {})

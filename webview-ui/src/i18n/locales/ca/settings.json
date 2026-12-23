@@ -155,14 +155,9 @@
 		},
 		"description": "Configureu la configuració d'indexació de la base de codi per habilitar la cerca semàntica del vostre projecte. <0>Més informació</0>",
 		"statusTitle": "Estat",
-		"indexingFilesRetrying": "Fitxers amb errors d'indexació: {{count}}. Reintentant {{path}}: {{reason}}",
-		"indexingFilesFailed": "Fitxers amb errors d'indexació: {{count}}. Els reintents automàtics han acabat per a {{path}}: {{reason}}",
+		"indexingFilesFailed": "Fitxers que no s'han pogut indexar: {{count}}. Exemple: {{path}}: {{reason}}",
 		"failedFileDetails": "Detalls dels fitxers amb errors",
 		"failedFileReason": "Motiu",
-		"failedFileStates": {
-			"retrying": "Reintent automàtic pendent",
-			"exhausted": "Reintents automàtics acabats"
-		},
 		"failedFileActivities": {
 			"read": "Llegir el fitxer",
 			"parse": "Analitzar el fitxer",

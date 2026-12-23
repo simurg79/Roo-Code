@@ -127,6 +127,32 @@ describe("FileIndexWriter", () => {
 		vi.useRealTimers()
 	})
 
+	it("T54 retryTransient and the withRevision fallback record the cause code; verify mismatch has none", async () => {
+		const reset = () => Object.assign(new TypeError("fetch failed"), { cause: { code: "ECONNRESET" } })
+		store.upsertPoints.mockRejectedValue(reset())
+		const pending = writer.replace(filePath, "hash", blocks(1), embedder, attempt.signal).catch((error) => error)
+		await vi.advanceTimersByTimeAsync(1500)
+		await pending
+		expect(failures.get("file.ts")).toMatchObject({
+			activity: "upsert",
+			reason: "fetch failed (ECONNRESET)",
+			causeCode: "ECONNRESET",
+			state: "exhausted",
+		})
+
+		failures.resetAllBudgets()
+		failures.clear("file.ts")
+		cache.invalidateFile.mockRejectedValueOnce(Object.assign(new Error("disk failed"), { code: "EIO" }))
+		await writer.replace(filePath, "other", blocks(1), embedder, attempt.signal).catch(() => undefined)
+		expect(failures.get("file.ts")).toMatchObject({ reason: "disk failed (EIO)", causeCode: "EIO" })
+
+		store.upsertPoints.mockResolvedValue(undefined)
+		store.countPointsForFile.mockResolvedValue({ current: 0, other: 0 })
+		await writer.replace(filePath, "third", blocks(1), embedder, attempt.signal).catch(() => undefined)
+		expect(failures.get("file.ts")).toMatchObject({ activity: "verify" })
+		expect(failures.get("file.ts")?.causeCode).toBeUndefined()
+	})
+
 	it.each(["embed", "upsert", "delete", "verify", "remove"])(
 		"retries only %s at 500/1000 ms and preserves its generation",
 		async (activity) => {
@@ -318,7 +344,7 @@ describe("FileIndexWriter", () => {
 		await writer.replace(filePath, "hash", blocks(2), embedder, attempt.signal)
 		expect(embedder.createEmbeddings).toHaveBeenCalledOnce()
 		expect(store.upsertPoints).toHaveBeenCalledOnce()
-		expect(cache.completeFile).toHaveBeenCalledWith(filePath, "hash")
+		expect(cache.completeFile).toHaveBeenCalledWith(filePath, "hash", expect.any(Number))
 		expect(paused.state().pausedUntil).toBe(resumeAt)
 		expect(pacers.get(independentScope).state().pausedUntil).toBeUndefined()
 		expect(failures.list()).toEqual([])
@@ -394,7 +420,7 @@ describe("FileIndexWriter", () => {
 		held.resolve()
 		await current
 		expect(await old).toMatchObject({ name: "AbortError" })
-		expect(cache.completeFile).toHaveBeenCalledExactlyOnceWith(filePath, "new")
+		expect(cache.completeFile).toHaveBeenCalledExactlyOnceWith(filePath, "new", expect.any(Number))
 		expect(store.countPointsForFile).toHaveBeenCalledTimes(2)
 	})
 
@@ -409,7 +435,7 @@ describe("FileIndexWriter", () => {
 		expect(store.deletePointsByFilePath).not.toHaveBeenCalled()
 		held.resolve()
 		await pending
-		expect(cache.completeFile).toHaveBeenCalledWith(filePath, "hash")
+		expect(cache.completeFile).toHaveBeenCalledWith(filePath, "hash", expect.any(Number))
 	})
 
 	it.each(["replace", "remove"] as const)(
@@ -471,7 +497,7 @@ describe("FileIndexWriter", () => {
 		await pending
 		expect(store.deletePointsByFilePath).toHaveBeenCalledWith(filePath, 17)
 		expect(store.countPointsForFile).toHaveBeenCalledWith(filePath, 17)
-		expect(cache.completeFile).toHaveBeenCalledWith(filePath, "hash")
+		expect(cache.completeFile).toHaveBeenCalledWith(filePath, "hash", expect.any(Number))
 		expect(onComplete).toHaveBeenCalledWith(2)
 		expect(store.upsertPoints.mock.invocationCallOrder[1]).toBeLessThan(
 			store.deletePointsByFilePath.mock.invocationCallOrder[0],
@@ -508,7 +534,7 @@ describe("FileIndexWriter", () => {
 		expect(embedder.createEmbeddings).not.toHaveBeenCalled()
 		expect(store.upsertPoints).not.toHaveBeenCalled()
 		expect(store.deletePointsByFilePath).toHaveBeenCalledWith(filePath, 17)
-		expect(cache.completeFile).toHaveBeenCalledWith(filePath, "hash")
+		expect(cache.completeFile).toHaveBeenCalledWith(filePath, "hash", expect.any(Number))
 	})
 
 	it("does not issue cleanup or completion after a failed batch", async () => {
@@ -565,7 +591,7 @@ describe("FileIndexWriter", () => {
 			if (outcome === "complete") {
 				expect(result).toBeUndefined()
 				expect(store.countPointsForFile).toHaveBeenCalledTimes(2)
-				expect(cache.completeFile).toHaveBeenCalledWith(filePath, "hash")
+				expect(cache.completeFile).toHaveBeenCalledWith(filePath, "hash", expect.any(Number))
 				expect(onComplete).toHaveBeenCalledOnce()
 				expect(gate.needsReconciliation(filePath)).toBe(false)
 			} else {
@@ -595,7 +621,7 @@ describe("FileIndexWriter", () => {
 		await vi.advanceTimersByTimeAsync(1)
 		await pending
 		expect(store.countPointsForFile).toHaveBeenCalledTimes(3)
-		expect(cache.completeFile).toHaveBeenCalledWith(filePath, "hash")
+		expect(cache.completeFile).toHaveBeenCalledWith(filePath, "hash", expect.any(Number))
 	})
 
 	it("invalidates a completed file before removal and drops its open record only after success", async () => {

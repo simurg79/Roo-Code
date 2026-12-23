@@ -423,7 +423,9 @@
 		"indexed": "已索引",
 		"error": "索引错误",
 		"status": "索引状态",
-		"stopping": "正在停止索引..."
+		"stopping": "正在停止索引...",
+		"filesFailed_one": "1 个文件无法索引",
+		"filesFailed_other": "{{count}} 个文件无法索引"
 	},
 	"versionIndicator": {
 		"ariaLabel": "版本 {{version}} - 点击查看发布说明"

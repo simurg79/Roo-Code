@@ -204,7 +204,11 @@ describe("FileWatcher per-file completion", () => {
 			pacers,
 		)
 		await orchestrator.startIndexing()
-		expect(state.state).toBe(Object.keys(cache.getOpenFiles()).length ? "Standby" : "Indexed")
+		// The stub scanner does not process open records, so only exhausted ones let the state reach Indexed.
+		const pendingOpen = Object.keys(cache.getOpenFiles()).some(
+			(filePath) => failures.get(path.relative(workspace, filePath).replace(/\\/g, "/"))?.state !== "exhausted",
+		)
+		expect(state.state).toBe(pendingOpen ? "Indexing" : "Indexed")
 	}
 
 	async function useRealCache() {
@@ -360,7 +364,7 @@ describe("FileWatcher per-file completion", () => {
 			finish: async () => {
 				await drain()
 				expect(watcher.isProcessing).toBe(false)
-				expect(state.state).toBe(failures.list().length ? "Standby" : "Indexed")
+				expect(state.state).toBe("Indexed")
 			},
 			getStatus: () => ({ state: state.state, message: state.setSystemState.mock.calls.at(-1)?.[1] }),
 			getHash: (filePath) => hashes[filePath],
@@ -467,7 +471,13 @@ describe("FileWatcher per-file completion", () => {
 			failAt(stage, errorWithCode(code))
 			expect(await watcher.processFile(fileA)).toMatchObject({ status: "local_error" })
 			expect(failures.list()).toEqual([
-				expect.objectContaining({ path: "a.ts", activity: "read", state: "exhausted" }),
+				expect.objectContaining({
+					path: "a.ts",
+					activity: "read",
+					state: "exhausted",
+					reason: `gone (${code})`,
+					causeCode: code,
+				}),
 			])
 		})
 
@@ -569,9 +579,9 @@ describe("FileWatcher per-file completion", () => {
 		})
 	})
 
-	it("retains exhausted budgets across batches and renews only the hashed changed path", async () => {
+	it("T53 a file edit permits one fresh bounded attempt without renewing an unchanged failure", async () => {
 		embedder.createEmbeddings.mockRejectedValue(Object.assign(new Error("unavailable"), { status: 503 }))
-		await watcher.initialize()
+		await start()
 		await queue()
 		await vi.advanceTimersByTimeAsync(1500)
 		expect(embedder.createEmbeddings).toHaveBeenCalledTimes(3)
@@ -586,7 +596,11 @@ describe("FileWatcher per-file completion", () => {
 		await queue([fileA])
 		await vi.advanceTimersByTimeAsync(1500)
 		expect(embedder.createEmbeddings).toHaveBeenCalledTimes(9)
-		expect(failures.list()).toHaveLength(2)
+		expect(failures.get("a.ts")).toMatchObject({ revision: hash("new content"), attempt: 3, state: "exhausted" })
+		expect(failures.get("b.ts")).toMatchObject({ revision: hash("content b"), attempt: 3, state: "exhausted" })
+		await vi.advanceTimersByTimeAsync(60_000)
+		expect(embedder.createEmbeddings).toHaveBeenCalledTimes(9)
+		expect(state.state).toBe("Indexed")
 	})
 
 	it("aborts a path retry on a newer event before renewing its hash and leaves another path alone", async () => {
@@ -726,7 +740,7 @@ describe("FileWatcher per-file completion", () => {
 		expect(disk).toEqual({ hashes: {}, open: { [fileA]: true } })
 		expect(points.size).toBe(1)
 		expect(finished.mock.calls[0][0].processedFiles[0].status).toBe("local_error")
-		expect(state.state).toBe("Standby")
+		expect(state.state).toBe("Indexed")
 		watcher.dispose()
 		hashes = { ...disk.hashes }
 		open = { ...disk.open }
@@ -832,7 +846,7 @@ describe("FileWatcher per-file completion", () => {
 		expect(cache.completeFile).not.toHaveBeenCalled()
 		expect(progress.mock.calls.map(([value]) => value.processedInBatch)).toEqual([0])
 		expect(finished.mock.calls[0][0].batchError).toBeInstanceOf(Error)
-		expect(state.state).toBe("Standby")
+		expect(state.state).toBe("Indexed")
 	})
 
 	it("T17 awaits durable invalidation before any embeddings or mutations", async () => {
@@ -904,7 +918,7 @@ describe("FileWatcher per-file completion", () => {
 			expect(failures.list()).toEqual([
 				expect.objectContaining({ path: "a.ts", activity: "upsert", reason: "disk full", state: "exhausted" }),
 			])
-			expect(state.state).toBe("Standby")
+			expect(state.state).toBe("Indexed")
 		},
 	)
 
@@ -1080,7 +1094,7 @@ describe("FileWatcher per-file completion", () => {
 				expect(state.state).toBe("Indexed")
 			} else {
 				expect(hashes[fileA]).toBeUndefined()
-				expect(state.state).toBe("Standby")
+				expect(state.state).toBe("Indexed")
 				failures.resetAllBudgets()
 				await queue()
 				expect(points.size).toBe(1)
@@ -1549,6 +1563,22 @@ describe("FileWatcher per-file completion", () => {
 		expect(state.state).toBe("Error")
 	})
 
+	it("T56 a live watcher batch interrupted after invalidation does not leave indexing active", async () => {
+		const request = deferred<{ embeddings: number[][] }>()
+		embedder.createEmbeddings.mockImplementationOnce(() => request.promise)
+		await start()
+		await queue([fileA])
+		expect(cache.getOpenFiles()).toEqual({ [fileA]: true })
+		expect(embedder.createEmbeddings).toHaveBeenCalledOnce()
+		request.reject(new DOMException("interrupted", "AbortError"))
+		await drain()
+		await vi.advanceTimersByTimeAsync(500)
+		expect(watcher.isProcessing).toBe(false)
+		expect(embedder.createEmbeddings).toHaveBeenCalledOnce()
+		expect(failures.get("a.ts")).toMatchObject({ state: "exhausted" })
+		expect(state.state).toBe("Indexed")
+	})
+
 	it("requeues never-started events when a batch aborts partway in a live session", async () => {
 		const paths = Array.from({ length: 12 }, (_, fileNumber) => path.join(workspace, `${fileNumber}.ts`))
 		const aborted = new Set(paths.slice(0, 10))
@@ -1786,7 +1816,7 @@ describe("FileWatcher per-file completion", () => {
 				expect(hashes[fileA]).toBeUndefined()
 				expect(open[fileA]).toBe(true)
 				expect(state.setSystemState).toHaveBeenLastCalledWith(
-					"Standby",
+					"Indexed",
 					"embeddings:orchestrator.indexingFilesFailed",
 					"changed-file-batch",
 				)
@@ -1948,7 +1978,7 @@ describe("FileWatcher per-file completion", () => {
 			expect(request).toHaveBeenCalledTimes(2)
 			expect(JSON.parse(request.mock.calls[1][1]!.body as string).input).toEqual([newSource])
 			expect(hashes[filePath]).toBe(hash(newSource))
-			expect(cache.completeFile).toHaveBeenCalledExactlyOnceWith(filePath, hash(newSource))
+			expect(cache.completeFile).toHaveBeenCalledExactlyOnceWith(filePath, hash(newSource), expect.any(Number))
 			expect([...points.values()].map((point) => point.payload.codeChunk)).toEqual([newSource])
 			expect(failures.list()).toEqual([])
 			expect(manager.state).toBe("Indexed")
@@ -2087,7 +2117,7 @@ describe("FileWatcher per-file completion", () => {
 		await drain()
 		expect(request).toHaveBeenCalledTimes(2)
 		expect(hashes[filePath]).toBe(hash(newSource))
-		expect(cache.completeFile).toHaveBeenCalledExactlyOnceWith(filePath, hash(newSource))
+		expect(cache.completeFile).toHaveBeenCalledExactlyOnceWith(filePath, hash(newSource), expect.any(Number))
 		expect([...points.values()].map((point) => point.payload.codeChunk)).toEqual([newSource])
 		expect(failures.list()).toEqual([])
 		expect(state.state).toBe("Indexed")

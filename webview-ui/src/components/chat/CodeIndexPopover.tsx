@@ -668,6 +668,14 @@ export const CodeIndexPopover: React.FC<CodeIndexPopoverProps> = ({
 										"bg-red-500": indexingStatus.systemStatus === "Error",
 									})}
 								/>
+								{hasFailedFiles && (
+									<span
+										data-testid="code-index-failed-files-warning"
+										className="inline-flex items-center gap-1 mr-2 text-vscode-editorWarning-foreground">
+										<AlertTriangle className="w-3 h-3" aria-hidden="true" />
+										{failedFileSummary?.count ?? indexingStatus.failedFiles?.length ?? 0}
+									</span>
+								)}
 								{t(`settings:codeIndex.indexingStatuses.${indexingStatus.systemStatus.toLowerCase()}`)}
 								{indexingStatus.message ? ` - ${indexingStatus.message}` : ""}
 							</div>
@@ -706,12 +714,7 @@ export const CodeIndexPopover: React.FC<CodeIndexPopoverProps> = ({
 								<div className="space-y-2 text-sm text-vscode-descriptionForeground break-words">
 									{failedFileSummary && (
 										<p className="m-0" role="status">
-											{t(
-												failedFileSummary.state === "retrying"
-													? "settings:codeIndex.indexingFilesRetrying"
-													: "settings:codeIndex.indexingFilesFailed",
-												{ ...failedFileSummary },
-											)}
+											{t("settings:codeIndex.indexingFilesFailed", { ...failedFileSummary })}
 										</p>
 									)}
 									<details>
@@ -728,9 +731,6 @@ export const CodeIndexPopover: React.FC<CodeIndexPopoverProps> = ({
 														{t(
 															`settings:codeIndex.failedFileActivities.${failedFile.activity}`,
 														)}
-													</div>
-													<div>
-														{t(`settings:codeIndex.failedFileStates.${failedFile.state}`)}
 													</div>
 													<div>
 														{t("settings:codeIndex.failedFileReason")}: {failedFile.reason}

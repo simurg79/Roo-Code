@@ -15,6 +15,7 @@ export interface FailedFile {
 	classification: IndexingErrorClassification
 	attempt: number
 	state: FileFailureState
+	causeCode?: string
 	delayMs?: number
 	delaySource?: RetryFailure["delaySource"]
 	retryAfterRefusedMs?: number
@@ -133,9 +134,11 @@ export class FileFailureRegistry {
 		state: FileFailureState,
 		classification: IndexingErrorClassification = "permanent",
 		delay?: Pick<RetryFailure, "delayMs" | "delaySource" | "retryAfterRefusedMs">,
+		causeCode?: string,
 	): void {
 		if (!this.isCurrent(path, revision)) return
-		const failure = { path, revision, activity, reason, attempt, state, classification, ...delay }
+		const failure: FailedFile = { path, revision, activity, reason, attempt, state, classification, ...delay }
+		if (causeCode) failure.causeCode = causeCode
 		this.revisions.get(path)!.failures.set(activity, failure)
 		this.entries.set(path, failure)
 		for (const listener of this.records) listener(failure)

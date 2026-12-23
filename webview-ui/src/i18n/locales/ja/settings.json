@@ -155,14 +155,9 @@
 		},
 		"description": "プロジェクトのセマンティック検索を有効にするためのコードベースインデックス設定を構成します。<0>詳細はこちら</0>",
 		"statusTitle": "ステータス",
-		"indexingFilesRetrying": "インデックス作成に失敗したファイル: {{count}}。{{path}} を再試行中: {{reason}}",
-		"indexingFilesFailed": "インデックス作成に失敗したファイル: {{count}}。{{path}} の自動再試行は終了しました: {{reason}}",
+		"indexingFilesFailed": "インデックスできなかったファイル: {{count}}。例: {{path}}: {{reason}}",
 		"failedFileDetails": "失敗したファイルの詳細",
 		"failedFileReason": "理由",
-		"failedFileStates": {
-			"retrying": "自動再試行待ち",
-			"exhausted": "自動再試行終了"
-		},
 		"failedFileActivities": {
 			"read": "ファイルの読み取り",
 			"parse": "ファイルの解析",
