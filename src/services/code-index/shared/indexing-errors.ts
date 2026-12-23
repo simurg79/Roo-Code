@@ -91,6 +91,18 @@ function numericStatus(error: ErrorShape): number | undefined {
 	)
 }
 
+export function getIndexingErrorCauseCode(error: unknown): string | undefined {
+	return errorChain(error).find((entry) => typeof entry.code === "string")?.code
+}
+
+/** Builds the registry reason, appending the cause code when the message lacks it (spec 29). */
+export function describeFailure(error: unknown): { reason: string; causeCode?: string } {
+	const message = error instanceof Error ? error.message : String(error)
+	const causeCode = getIndexingErrorCauseCode(error)
+	if (!causeCode) return { reason: message }
+	return { reason: message.includes(causeCode) ? message : `${message} (${causeCode})`, causeCode }
+}
+
 export function getIndexingErrorStatusCode(error: unknown): number | undefined {
 	for (const entry of errorChain(error)) {
 		const status = numericStatus(entry)

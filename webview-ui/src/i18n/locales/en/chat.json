@@ -418,7 +418,9 @@
 		"indexed": "Indexed",
 		"error": "Index error",
 		"status": "Index status",
-		"stopping": "Stopping indexing..."
+		"stopping": "Stopping indexing...",
+		"filesFailed_one": "1 file could not be indexed",
+		"filesFailed_other": "{{count}} files could not be indexed"
 	},
 	"versionIndicator": {
 		"ariaLabel": "Version {{version}} - Click to view release notes"

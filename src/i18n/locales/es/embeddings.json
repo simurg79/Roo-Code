@@ -77,7 +77,6 @@
 		"indexingStopping": "Deteniendo la indexación...",
 		"indexingStopped": "Indexación detenida por el usuario.",
 		"indexingStoppedPartial": "Indexación detenida. Datos de índice parciales conservados.",
-		"indexingFilesRetrying": "Reintentando los archivos fallidos. Índice parcial disponible.",
-		"indexingFilesFailed": "Quedan errores en archivos. No hay reintentos automáticos pendientes. Índice parcial disponible."
+		"indexingFilesFailed": "Algunos archivos no se pudieron indexar. Índice parcial disponible."
 	}
 }

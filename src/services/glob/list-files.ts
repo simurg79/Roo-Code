@@ -104,17 +104,18 @@ export async function listFiles(
 			allowed,
 			onTimeout,
 		)
-		files.push(...included.files)
-		directories.push(...included.directories)
+		appendAll(files, included.files)
+		appendAll(directories, included.directories)
 		firstLevelDirs = included.directories.filter((entry) =>
 			arePathsEqual(path.dirname(path.resolve(entry)), absolutePath),
 		)
 	} else {
-		files.push(
-			...(await listFilesWithRipgrep(rgPath, dirPath, recursive, limit, context.options, allowed, onTimeout)),
+		appendAll(
+			files,
+			await listFilesWithRipgrep(rgPath, dirPath, recursive, limit, context.options, allowed, onTimeout),
 		)
 		const ignoreInstance = context.options.respectGitignore ? await createIgnoreInstance(dirPath) : ignore()
-		directories.push(...(await listFilteredDirectories(dirPath, recursive, ignoreInstance, limit, allowed)))
+		appendAll(directories, await listFilteredDirectories(dirPath, recursive, ignoreInstance, limit, allowed))
 		firstLevelDirs = directories.filter((entry) => arePathsEqual(path.dirname(path.resolve(entry)), absolutePath))
 		if (recursive && files.length + directories.length >= limit) {
 			firstLevelDirs = await listFilteredDirectories(dirPath, false, ignoreInstance, limit, allowed)
@@ -127,8 +128,8 @@ export async function listFiles(
 		directories.push(rootEntry)
 		if (recursive && root !== requestedRoot) {
 			const included = await listIncludedRoot(rgPath, root.root, true, limit, root, context, allowed, onTimeout)
-			files.push(...included.files)
-			directories.push(...included.directories)
+			appendAll(files, included.files)
+			appendAll(directories, included.directories)
 		}
 	}
 
@@ -141,6 +142,11 @@ export async function listFiles(
 	const checkedBlockedPaths = legacyOutsideRequest ? undefined : [...blockedPaths]
 	// The timeout flag is appended only when set so existing callers' tuple shapes stay unchanged.
 	return timedOut ? [entries, didHitLimit, checkedBlockedPaths, true] : [entries, didHitLimit, checkedBlockedPaths]
+}
+
+// push(...items) overflows the call stack at the 200,000-entry limit.
+function appendAll(target: string[], items: string[]): void {
+	for (const item of items) target.push(item)
 }
 
 export function buildIncludedRootArgs(relativeTarget: string, options: DiscoveryOptions): string[] {

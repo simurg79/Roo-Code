@@ -423,7 +423,9 @@
 		"indexed": "Đã lập chỉ mục",
 		"error": "Lỗi chỉ mục",
 		"status": "Trạng thái chỉ mục",
-		"stopping": "Đang dừng lập chỉ mục..."
+		"stopping": "Đang dừng lập chỉ mục...",
+		"filesFailed_one": "1 tệp không thể lập chỉ mục",
+		"filesFailed_other": "{{count}} tệp không thể lập chỉ mục"
 	},
 	"versionIndicator": {
 		"ariaLabel": "Phiên bản {{version}} - Nhấp để xem ghi chú phát hành"

@@ -422,7 +422,9 @@
 		"indexed": "Indicizzato",
 		"error": "Errore indice",
 		"status": "Stato indice",
-		"stopping": "Interruzione dell'indicizzazione..."
+		"stopping": "Interruzione dell'indicizzazione...",
+		"filesFailed_one": "1 file non è stato indicizzato",
+		"filesFailed_other": "{{count}} file non sono stati indicizzati"
 	},
 	"versionIndicator": {
 		"ariaLabel": "Versione {{version}} - Clicca per visualizzare le note di rilascio"

@@ -8,6 +8,7 @@ import * as vscode from "vscode"
 import { buildIncludedRootArgs, listFiles } from "../list-files"
 import { type DiscoveryContext } from "../discovery-options"
 import { DIRS_TO_IGNORE } from "../constants"
+import { MAX_LIST_FILES_LIMIT_CODE_INDEX } from "../../code-index/constants"
 
 vi.mock("vscode", () => ({
 	env: { appRoot: "/mock/app" },
@@ -112,7 +113,58 @@ describe("listing discovery", () => {
 		expect(calls[1][2]).toEqual({ cwd: outside })
 	})
 
-	it("kills a hung ripgrep after 10 seconds and returns the partial entries already read", async () => {
+	it.each([
+		[50_001, 50_002, false],
+		[200_000, 200_000, true],
+	])(
+		"T57 listing %i files plus a directory returns %i total entries (limited=%s)",
+		async (fileCount, total, limited) => {
+			const subdirectory = await directory(outside, "sources")
+			context.includedRoots = []
+			outputs = [Array.from({ length: fileCount }, (_, index) => `sources/file-${index}.ts\n`).join("")]
+			const [entries, didHitLimit, , timedOut] = await listFiles(
+				outside,
+				true,
+				MAX_LIST_FILES_LIMIT_CODE_INDEX,
+				context,
+			)
+			expect(entries).toHaveLength(total)
+			expect(entries[0]).toBe(subdirectory)
+			expect(entries.filter((entry) => entry.endsWith(".ts"))).toHaveLength(total - 1)
+			expect(didHitLimit).toBe(limited)
+			expect(timedOut).toBeUndefined()
+		},
+	)
+
+	it.each(["direct", "merged"])("keeps large included-root batches intact (%s)", async (listing) => {
+		context.rooIgnore = ignore()
+		context.hasRooIgnoreRules = false
+		context.options.respectGitignore = false
+		const subdirectory = await directory(outside, "sources")
+		const fileCount = 150_000
+		const includedOutput = Array.from({ length: fileCount }, (_, index) => `sources/file-${index}.ts\n`).join("")
+		const mergingRoots = listing === "merged"
+		outputs = mergingRoots ? ["local.ts\n", includedOutput] : [includedOutput]
+
+		const [entries, didHitLimit, , timedOut] = await listFiles(
+			mergingRoots ? workspace : outside,
+			true,
+			MAX_LIST_FILES_LIMIT_CODE_INDEX,
+			context,
+		)
+
+		expect(entries).toHaveLength(fileCount + (mergingRoots ? 3 : 1))
+		expect(entries).toContain(subdirectory)
+		expect(entries).toContain(path.join(outside, "sources", `file-${fileCount - 1}.ts`))
+		if (mergingRoots) {
+			expect(entries).toContain(path.join(workspace, "local.ts"))
+			expect(entries).toContain(`${outside}/`)
+		}
+		expect(didHitLimit).toBe(false)
+		expect(timedOut).toBeUndefined()
+	})
+
+	it("T57 kills a hung ripgrep at 10 seconds and returns partial entries", async () => {
 		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] })
 		const warn = vi.spyOn(console, "warn").mockImplementation(() => {})
 		try {

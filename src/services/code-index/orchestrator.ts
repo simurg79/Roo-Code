@@ -16,6 +16,8 @@ import { codeIndexLog } from "./code-index-log"
 
 import { ProviderPacerRegistry } from "./provider-pacer"
 import { formatProviderWaitMessage } from "./shared/provider-wait-message"
+import { resolveRecoveryStatus } from "./shared/recovery-status"
+import { toIndexPath } from "../glob/discovery-options"
 
 export class CodeIndexOrchestrator {
 	private _fileWatcherSubscriptions: vscode.Disposable[] = []
@@ -80,6 +82,28 @@ export class CodeIndexOrchestrator {
 		)
 	}
 
+	// Exhausted entries and their open records are not pending work (file-recovery design Decision 4).
+	private hasPendingWork(includeScan = true): boolean {
+		if ((includeScan && this._isProcessing) || this.watcherBatchPending) return true
+		if (this.providerPacers.waitingPaths().length > 0) return true
+		if (this.failures.list().some((failure) => failure.state === "retrying")) return true
+		return Object.keys(this.cacheManager.getOpenFiles()).some(
+			(filePath) => this.failures.get(toIndexPath(filePath, this.workspacePath))?.state !== "exhausted",
+		)
+	}
+
+	public get pendingWork(): boolean {
+		return this.hasPendingWork()
+	}
+
+	private recoveryMessage(): string {
+		return t(
+			this.failures.list().length > 0
+				? "embeddings:orchestrator.indexingFilesFailed"
+				: "embeddings:orchestrator.fileWatcherStarted",
+		)
+	}
+
 	private updateRecoveryStatus(
 		signal: AbortSignal,
 		source = this._isProcessing ? "scan" : "changed-file-batch",
@@ -91,25 +115,24 @@ export class CodeIndexOrchestrator {
 			this.stateManager.state === "Stopping"
 		)
 			return
-		const failures = this.failures.list()
-		const retrying = failures.some((failure) => failure.state === "retrying")
-		const recoveryMessage = t(
-			retrying ? "embeddings:orchestrator.indexingFilesRetrying" : "embeddings:orchestrator.indexingFilesFailed",
-		)
-		const providerWaits = this.providerPacers.providerWaits()
-		if (this.providerPacers.hasWaitingRequests()) {
-			this.stateManager.setSystemState("Indexing", formatProviderWaitMessage(providerWaits), source)
-		} else if (this._isProcessing || this.watcherBatchPending || retrying) {
-			this.stateManager.setSystemState("Indexing", failures.length > 0 ? recoveryMessage : undefined, source)
-		} else if (this.hasIncompleteFiles()) {
-			this.stateManager.setSystemState("Standby", recoveryMessage, source)
-		} else if (this.collectionIncomplete) {
+		const waiting = this.providerPacers.hasWaitingRequests()
+		const pending = this.hasPendingWork()
+		if (!waiting && !pending && this.collectionIncomplete) {
 			this.recoveryCompletion ??= this.completeRecovery(signal, source).finally(() => {
 				this.recoveryCompletion = undefined
 			})
-		} else {
-			this.stateManager.setSystemState("Indexed", t("embeddings:orchestrator.fileWatcherStarted"), source)
+			return
 		}
+		const status = resolveRecoveryStatus({
+			failedCount: this.failures.list().length,
+			pending,
+			waitingMessage: waiting ? formatProviderWaitMessage(this.providerPacers.providerWaits()) : undefined,
+		})
+		this.stateManager.setSystemState(
+			status.state,
+			status.message ?? (status.messageKey ? t(status.messageKey) : undefined),
+			source,
+		)
 	}
 
 	private async completeRecovery(signal: AbortSignal, source: string): Promise<void> {
@@ -119,8 +142,7 @@ export class CodeIndexOrchestrator {
 					!this.isLive(signal) ||
 					this.stopped ||
 					this.stateManager.state === "Error" ||
-					this.hasIncompleteFiles() ||
-					this._isProcessing
+					this.hasPendingWork()
 				)
 					return
 				await this.vectorStore.markIndexingComplete()
@@ -247,14 +269,14 @@ export class CodeIndexOrchestrator {
 			await this.startWatcher(signal)
 			throwIfAborted(signal)
 			if (!this.isCurrentAttempt()) return
-			if (this.hasIncompleteFiles()) {
+			if (this.hasPendingWork(false)) {
 				this.updateRecoveryStatus(signal, "scan-end")
 				return
 			}
 			await this.writeGate.run(signal, () => this.vectorStore.markIndexingComplete())
 			this.collectionIncomplete = false
 			if (this.isLive(signal)) {
-				this.stateManager.setSystemState("Indexed", t("embeddings:orchestrator.fileWatcherStarted"), "scan-end")
+				this.stateManager.setSystemState("Indexed", this.recoveryMessage(), "scan-end")
 			}
 		} catch (error) {
 			this.rejectStartup?.(error)

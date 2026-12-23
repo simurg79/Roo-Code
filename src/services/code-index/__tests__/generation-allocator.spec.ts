@@ -174,8 +174,8 @@ describe("GenerationAllocator", () => {
 			held.resolve()
 			await pending
 			expect(vi.mocked(safeWriteJson).mock.calls.map((call) => call[1])).toEqual([
-				{ version: 2, fileHashes: {}, openFiles: {}, generationWatermark: undefined },
-				{ version: 2, fileHashes: {}, openFiles: {}, generationWatermark: 1024 },
+				{ version: 2, fileHashes: {}, fileGenerations: {}, openFiles: {}, generationWatermark: undefined },
+				{ version: 2, fileHashes: {}, fileGenerations: {}, openFiles: {}, generationWatermark: 1024 },
 			])
 			await expect(allocator.allocate()).resolves.toBe(1)
 		},

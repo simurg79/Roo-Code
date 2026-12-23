@@ -155,14 +155,9 @@
 		},
 		"description": "Projenizin anlamsal aramasını etkinleştirmek için kod tabanı indeksleme ayarlarını yapılandırın. <0>Daha fazla bilgi</0>",
 		"statusTitle": "Durum",
-		"indexingFilesRetrying": "İndeksleme hatası olan dosyalar: {{count}}. {{path}} yeniden deneniyor: {{reason}}",
-		"indexingFilesFailed": "İndeksleme hatası olan dosyalar: {{count}}. {{path}} için otomatik yeniden denemeler sona erdi: {{reason}}",
+		"indexingFilesFailed": "Dizinlenemeyen dosyalar: {{count}}. Örnek: {{path}}: {{reason}}",
 		"failedFileDetails": "Başarısız dosya ayrıntıları",
 		"failedFileReason": "Neden",
-		"failedFileStates": {
-			"retrying": "Otomatik yeniden deneme bekleniyor",
-			"exhausted": "Otomatik yeniden denemeler sona erdi"
-		},
 		"failedFileActivities": {
 			"read": "Dosyayı okuma",
 			"parse": "Dosyayı ayrıştırma",

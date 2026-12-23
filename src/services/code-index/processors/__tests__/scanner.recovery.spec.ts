@@ -276,6 +276,253 @@ describe("DirectoryScanner durable per-file recovery", () => {
 		}
 	}, vi)
 
+	describe("issue #165 reproduction", () => {
+		const connectionError = () => Object.assign(new TypeError("fetch failed"), { cause: { code: "ECONNRESET" } })
+
+		it("T48 a verify connection failure under a truncated listing retries and clears before scan end", async () => {
+			listedPaths = [fileA, fileB]
+			vi.mocked(listFiles).mockImplementation(async () => [[...listedPaths], true])
+			const count = store.countPointsForFile.getMockImplementation()!
+			store.countPointsForFile.mockImplementationOnce(async (filePath: string) => {
+				if (filePath !== fileA) return count(filePath, 0)
+				throw connectionError()
+			})
+			const recorded: any[] = []
+			failures.onDidRecord((failure) => recorded.push(failure))
+			const { orchestrator, state } = createOrchestrator()
+			const pending = orchestrator.startIndexing()
+			await vi.advanceTimersByTimeAsync(1500)
+			await pending
+			expect(recorded.map(({ activity, state }) => [activity, state])).toEqual([["verify", "retrying"]])
+			expect(
+				store.countPointsForFile.mock.calls.filter(([filePath]: string[]) => filePath === fileA),
+			).toHaveLength(2)
+			expect(failures.list()).toEqual([])
+			expect(cache.getHash(fileA)).toBe(contentHash)
+			expect(state.state).toBe("Indexed")
+			expect(store.markIndexingComplete).toHaveBeenCalled()
+		})
+
+		it("a budget reset during the retry wait leaves the entry exhausted without a logged record", async () => {
+			store.countPointsForFile.mockImplementationOnce(async () => {
+				throw connectionError()
+			})
+			const recorded: any[] = []
+			failures.onDidRecord((failure) => recorded.push(failure))
+			const pending = scanner.scanDirectory(workspacePath, vi.fn())
+			await drain()
+			expect(failures.get("a.ts")?.state).toBe("retrying")
+			failures.resetAllBudgets()
+			await vi.advanceTimersByTimeAsync(1500)
+			await pending
+			expect(recorded.map(({ state }) => state)).toEqual(["retrying"])
+			expect(failures.get("a.ts")?.state).toBe("exhausted")
+			expect(store.countPointsForFile).toHaveBeenCalledTimes(1)
+		})
+	})
+
+	describe("issue #165 unlisted failed paths under an incomplete listing", () => {
+		const truncated = () => vi.mocked(listFiles).mockImplementation(async () => [[...listedPaths], true])
+		const exhaust = (relativePath: string, revision = contentHash) => {
+			failures.renew(relativePath, revision)
+			failures.record(relativePath, revision, "verify", "fetch failed", 1, "exhausted", "connection")
+		}
+
+		it("T51 an eligible unlisted failed path is processed", async () => {
+			truncated()
+			listedPaths = [fileB]
+			exhaust("a.ts", "older")
+			await scanner.scanDirectory(workspacePath, vi.fn())
+			expect(parser.parseFile.mock.calls.map(([filePath]: string[]) => filePath).sort()).toEqual([fileA, fileB])
+			expect(cache.getHash(fileA)).toBe(contentHash)
+			expect(failures.list()).toEqual([])
+		})
+
+		it.each(["missing", "excluded", "oversized"] as const)(
+			"T51 an unlisted failed path that is now %s is removed and its entry cleared",
+			async (condition) => {
+				truncated()
+				cache.completeFile(fileA, "older")
+				seed(fileA)
+				listedPaths = [fileB]
+				exhaust("a.ts", "older")
+				if (condition === "missing")
+					vi.mocked(stat).mockImplementation(async (filePath) => {
+						if (filePath === fileA) throw Object.assign(new Error("gone"), { code: "ENOENT" })
+						return { size: 100 } as any
+					})
+				if (condition === "excluded")
+					ignore.ignores.mockImplementation((filePath: string) => filePath.endsWith("a.ts"))
+				if (condition === "oversized")
+					vi.mocked(stat).mockImplementation(
+						async (filePath) => ({ size: filePath === fileA ? MAX_FILE_SIZE_BYTES + 1 : 100 }) as any,
+					)
+				const result = await scanner.scanDirectory(workspacePath, vi.fn())
+				expect(store.deletePointsByFilePath).toHaveBeenCalledWith(fileA, expect.any(Number))
+				expect(filePoints(fileA)).toEqual([])
+				expect(cache.isTracked(fileA)).toBe(false)
+				expect(failures.list()).toEqual([])
+				expect(result.incompleteFiles).toEqual([])
+			},
+		)
+
+		it("T51/T52 an unlisted exhausted file confirmed complete is cleared with one count and no embedding", async () => {
+			await scanner.scanDirectory(workspacePath)
+			truncated()
+			listedPaths = [fileB]
+			exhaust("a.ts")
+			store.countPointsForFile.mockClear()
+			embedder.createEmbeddings.mockClear()
+			store.upsertPoints.mockClear()
+			store.deletePointsByFilePath.mockClear()
+			const recorded: any[] = []
+			failures.onDidRecord((failure) => recorded.push(failure))
+			await scanner.scanDirectory(workspacePath, vi.fn())
+			expect(
+				store.countPointsForFile.mock.calls.filter(([filePath]: string[]) => filePath === fileA),
+			).toHaveLength(1)
+			expect(store.upsertPoints.mock.calls.flat(2).some((point: any) => point.payload.filePath === "a.ts")).toBe(
+				false,
+			)
+			expect(embedder.createEmbeddings).toHaveBeenCalledTimes(1)
+			expect(store.deletePointsByFilePath).not.toHaveBeenCalledWith(fileA, expect.anything())
+			expect(recorded).toEqual([])
+			expect(failures.list()).toEqual([])
+		})
+
+		it.each(["mismatch", "no generation", "reconciliation", "count error"] as const)(
+			"T52 %s leaves an unchanged exhausted file exhausted with no embedding, write or record",
+			async (condition) => {
+				await scanner.scanDirectory(workspacePath)
+				if (condition === "no generation") cache.completeFile(fileA, contentHash)
+				if (condition === "reconciliation") gate.recover([fileA])
+				exhaust("a.ts")
+				if (condition === "mismatch") store.countPointsForFile.mockResolvedValueOnce({ current: 0, other: 0 })
+				if (condition === "count error")
+					store.countPointsForFile.mockRejectedValueOnce(new Error("fetch failed"))
+				embedder.createEmbeddings.mockClear()
+				store.upsertPoints.mockClear()
+				store.deletePointsByFilePath.mockClear()
+				const recorded: any[] = []
+				failures.onDidRecord((failure) => recorded.push(failure))
+				await scanner.scanDirectory(workspacePath, vi.fn())
+				expect(embedder.createEmbeddings).not.toHaveBeenCalled()
+				expect(store.upsertPoints).not.toHaveBeenCalled()
+				expect(store.deletePointsByFilePath).not.toHaveBeenCalled()
+				expect(recorded).toEqual([])
+				expect(failures.get("a.ts")).toMatchObject({ state: "exhausted" })
+			},
+		)
+
+		it("T52 the confirmation count waits out a store pause and then clears the entry", async () => {
+			await scanner.scanDirectory(workspacePath)
+			exhaust("a.ts")
+			const pacer = pacers.get(store.rateLimitScope)
+			pacer.reportRateLimit({ status: 429, retryAfterMs: 30_000 }, pacer.markIssued())
+			store.countPointsForFile.mockClear()
+			embedder.createEmbeddings.mockClear()
+			const pending = scanner.scanDirectory(workspacePath, vi.fn())
+			await drain()
+			expect(store.countPointsForFile).not.toHaveBeenCalled()
+			expect(pacers.waitingPaths()).toContain("a.ts")
+			await vi.advanceTimersByTimeAsync(30_000)
+			await pending
+			expect(store.countPointsForFile).toHaveBeenCalledOnce()
+			expect(embedder.createEmbeddings).not.toHaveBeenCalled()
+			expect(failures.list()).toEqual([])
+		})
+
+		it("T52 a 429 from the confirmation count pauses the store pacer, is not retried and leaves the entry exhausted", async () => {
+			await scanner.scanDirectory(workspacePath)
+			exhaust("a.ts")
+			store.countPointsForFile
+				.mockClear()
+				.mockRejectedValueOnce(Object.assign(new Error("limited"), { status: 429, retryAfterMs: 30_000 }))
+			embedder.createEmbeddings.mockClear()
+			store.upsertPoints.mockClear()
+			const recorded: any[] = []
+			failures.onDidRecord((failure) => recorded.push(failure))
+			const pending = scanner.scanDirectory(workspacePath, vi.fn())
+			await drain()
+			expect(pacers.get(store.rateLimitScope).state().pausedUntil).toBe(Date.now() + 30_000)
+			await vi.advanceTimersByTimeAsync(30_000)
+			await pending
+			expect(store.countPointsForFile).toHaveBeenCalledOnce()
+			expect(embedder.createEmbeddings).not.toHaveBeenCalled()
+			expect(store.upsertPoints).not.toHaveBeenCalled()
+			expect(recorded).toEqual([])
+			expect(failures.get("a.ts")).toMatchObject({ state: "exhausted" })
+		})
+
+		// A reserved watermark marks the cache as ordered, so the allocator keeps it instead of clearing it.
+		it("T56 an unlisted open record with an empty registry is processed and the scan ends Indexed", async () => {
+			await cache.reserveGenerations(1024)
+			await cache.invalidateFile(fileA)
+			truncated()
+			listedPaths = [fileB]
+			const { orchestrator, state } = createOrchestrator()
+			await orchestrator.startIndexing()
+			expect(parser.parseFile.mock.calls.map(([filePath]: string[]) => filePath)).toContain(fileA)
+			expect(cache.getOpenFiles()).toEqual({})
+			expect(state.state).toBe("Indexed")
+			expect(store.markIndexingComplete).toHaveBeenCalled()
+		})
+
+		it.each(["missing", "oversized"] as const)("T56 an unlisted %s open record is removed", async (condition) => {
+			await cache.reserveGenerations(1024)
+			await cache.invalidateFile(fileA)
+			seed(fileA)
+			truncated()
+			listedPaths = [fileB]
+			vi.mocked(stat).mockImplementation(async (filePath) => {
+				if (filePath !== fileA) return { size: 100 } as any
+				if (condition === "missing") throw Object.assign(new Error("gone"), { code: "ENOENT" })
+				return { size: MAX_FILE_SIZE_BYTES + 1 } as any
+			})
+			const { orchestrator, state } = createOrchestrator()
+			await orchestrator.startIndexing()
+			expect(filePoints(fileA)).toEqual([])
+			expect(cache.isTracked(fileA)).toBe(false)
+			expect(state.state).toBe("Indexed")
+		})
+
+		it("T49 a second scan for the same content does not stop the first replacement from clearing", async () => {
+			const held = deferred<{ current: number; other: number }>()
+			const count = store.countPointsForFile.getMockImplementation()!
+			store.countPointsForFile.mockImplementationOnce(async () => {
+				throw Object.assign(new TypeError("fetch failed"), { cause: { code: "ECONNRESET" } })
+			})
+			store.countPointsForFile.mockImplementationOnce(async (filePath: string, generation: number) => {
+				const counts = await count(filePath, generation)
+				return held.promise.then(() => counts)
+			})
+			const first = scanner.scanDirectory(workspacePath, vi.fn())
+			await vi.advanceTimersByTimeAsync(500)
+			expect(failures.get("a.ts")?.state).toBe("retrying")
+			const second = createScanner().scanDirectory(workspacePath, vi.fn())
+			await drain()
+			held.resolve({ current: 0, other: 0 })
+			await first
+			await second
+			expect(failures.list()).toEqual([])
+			expect(cache.getHash(fileA)).toBe(contentHash)
+		})
+
+		it("T49 an obsolete success never clears a newer revision's failure", async () => {
+			failures.renew("a.ts", contentHash)
+			failures.renew("a.ts", "newer")
+			failures.record("a.ts", "newer", "embed", "failed", 1, "exhausted")
+			failures.clear("a.ts", contentHash)
+			expect(failures.get("a.ts")).toMatchObject({ revision: "newer", state: "exhausted" })
+		})
+
+		it("T54 a scanner read failure records the cause code in the reason", async () => {
+			vi.mocked(stat).mockRejectedValueOnce(Object.assign(new Error("read failed"), { cause: { code: "EIO" } }))
+			await scanner.scanDirectory(workspacePath, vi.fn())
+			expect(failures.get("a.ts")).toMatchObject({ reason: "read failed (EIO)", causeCode: "EIO" })
+		})
+	})
+
 	it("recovers a scan store request without reembedding and logs every retry plus its summary", async () => {
 		store.upsertPoints.mockRejectedValueOnce(Object.assign(new Error("unavailable"), { status: 503 }))
 		store.upsertPoints.mockRejectedValueOnce(Object.assign(new Error("unavailable"), { status: 503 }))
@@ -318,6 +565,35 @@ describe("DirectoryScanner durable per-file recovery", () => {
 				classification: "permanent",
 			}),
 		])
+	})
+
+	it("T53 idle time and plain scans keep the warning; reload permits one fresh bounded attempt", async () => {
+		listedPaths = [fileB]
+		await scanner.scanDirectory(workspacePath)
+		const failure = Object.assign(new Error("unavailable"), { status: 503 })
+		embedder.createEmbeddings.mockClear().mockRejectedValue(failure)
+		listedPaths = [fileA, fileB]
+		const initial = createOrchestrator()
+		const firstScan = initial.orchestrator.startIndexing()
+		await vi.advanceTimersByTimeAsync(2_000)
+		await firstScan
+		expect(embedder.createEmbeddings).toHaveBeenCalledTimes(3)
+		const warning = failures.list()
+		expect(warning).toEqual([expect.objectContaining({ path: "a.ts", state: "exhausted", attempt: 3 })])
+		expect(initial.state.state).toBe("Indexed")
+		await vi.advanceTimersByTimeAsync(60_000)
+		await scanner.scanDirectory(workspacePath)
+		expect(embedder.createEmbeddings).toHaveBeenCalledTimes(3)
+		expect(failures.list()).toEqual(warning)
+
+		await reload()
+		expect(failures.list()).toEqual([])
+		const freshScan = createOrchestrator().orchestrator.startIndexing()
+		await vi.advanceTimersByTimeAsync(2_000)
+		await freshScan
+		expect(embedder.createEmbeddings).toHaveBeenCalledTimes(6)
+		expect(failures.list()).toEqual([expect.objectContaining({ path: "a.ts", state: "exhausted", attempt: 3 })])
+		expect(cache.getHash(fileB)).toBe(contentHash)
 	})
 
 	it("blocks unchanged exhausted files in later scans but renews only changed paths", async () => {
@@ -1368,11 +1644,11 @@ describe("DirectoryScanner durable per-file recovery", () => {
 				expect(cache.getHash(fileA)).toBeUndefined()
 				expect(cache.getOpenFiles()[fileA]).toBe(true)
 				expect(retry.state.setSystemState).toHaveBeenLastCalledWith(
-					"Standby",
+					"Indexed",
 					"embeddings:orchestrator.indexingFilesFailed",
 					"scan-end",
 				)
-				expect(store.markIndexingComplete).not.toHaveBeenCalled()
+				expect(store.markIndexingComplete).toHaveBeenCalledOnce()
 			} else {
 				expect(cache.getHash(fileA)).toBe(contentHash)
 				expect(retry.state.state).toBe("Indexed")

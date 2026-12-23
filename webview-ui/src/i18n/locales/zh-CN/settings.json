@@ -105,14 +105,9 @@
 		"title": "代码库索引",
 		"description": "配置代码库索引设置以启用项目的语义搜索。<0>了解更多</0>",
 		"statusTitle": "状态",
-		"indexingFilesRetrying": "索引失败的文件：{{count}}。正在重试 {{path}}：{{reason}}",
-		"indexingFilesFailed": "索引失败的文件：{{count}}。{{path}} 的自动重试已结束：{{reason}}",
+		"indexingFilesFailed": "无法索引的文件：{{count}}。示例：{{path}}：{{reason}}",
 		"failedFileDetails": "失败文件详情",
 		"failedFileReason": "原因",
-		"failedFileStates": {
-			"retrying": "等待自动重试",
-			"exhausted": "自动重试已结束"
-		},
 		"failedFileActivities": {
 			"read": "读取文件",
 			"parse": "解析文件",

@@ -18,7 +18,7 @@ import { Package } from "../../../shared/package"
 import { FileFailureRegistry, UNKNOWN_REVISION, type FileFailureActivity } from "../file-failure-registry"
 import { codeIndexLog } from "../code-index-log"
 import { ProviderPacerRegistry } from "../provider-pacer"
-import { readSource, SOURCE_MISSING } from "../shared/indexing-errors"
+import { describeFailure, readSource, SOURCE_MISSING } from "../shared/indexing-errors"
 
 type FileEvent = { uri: vscode.Uri; type: "create" | "change" | "delete" }
 
@@ -348,13 +348,17 @@ export class FileWatcher implements IFileWatcher {
 				!signal.aborted &&
 				!(error instanceof Error && error.name === "AbortError")
 			) {
+				const { reason, causeCode } = describeFailure(error)
 				this.failures.record(
 					relativeFilePath,
 					revision,
 					activity,
-					error instanceof Error ? error.message : String(error),
+					reason,
 					1,
 					"exhausted",
+					undefined,
+					undefined,
+					causeCode,
 				)
 			}
 			if (signal.aborted && !this.signal.aborted)

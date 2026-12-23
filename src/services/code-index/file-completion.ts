@@ -7,6 +7,7 @@ import { BATCH_SEGMENT_THRESHOLD, QDRANT_CODE_BLOCK_NAMESPACE } from "./constant
 import { FileFailureRegistry, REMOVAL_REVISION, type FileFailureActivity } from "./file-failure-registry"
 import { ProviderPacerRegistry } from "./provider-pacer"
 import { retryWithPolicy } from "./shared/retry-policy"
+import { describeFailure } from "./shared/indexing-errors"
 import { toIndexPath } from "../glob/discovery-options"
 import { throwIfAborted } from "./parser-errors"
 
@@ -107,15 +108,17 @@ export class FileIndexWriter {
 				activity,
 				budget: this.failures.getRetryBudget(relativePath, revision, activity),
 				onFailure: ({ error, attempt, willRetry, classification, ...delay }) => {
+					const { reason, causeCode } = describeFailure(error)
 					this.failures.record(
 						relativePath,
 						revision,
 						activity,
-						error instanceof Error ? error.message : String(error),
+						reason,
 						attempt,
 						willRetry ? "retrying" : "exhausted",
 						classification,
 						delay,
+						causeCode,
 					)
 				},
 			},
@@ -139,13 +142,17 @@ export class FileIndexWriter {
 			return await operation(signal)
 		} catch (error) {
 			if (!signal.aborted && !this.failures.hasRevisionFailure(relativePath, revision)) {
+				const { reason, causeCode } = describeFailure(error)
 				this.failures.record(
 					relativePath,
 					revision,
 					revision === REMOVAL_REVISION ? "delete" : "upsert",
-					error instanceof Error ? error.message : String(error),
+					reason,
 					1,
 					"exhausted",
+					undefined,
+					undefined,
+					causeCode,
 				)
 			}
 			throw error
@@ -160,6 +167,8 @@ export class FileIndexWriter {
 					failure.attempt,
 					"exhausted",
 					failure.classification,
+					undefined,
+					failure.causeCode,
 				)
 			}
 		}
@@ -250,7 +259,7 @@ export class FileIndexWriter {
 				await verify()
 			}
 			throwIfAborted(signal)
-			this.cache.completeFile(filePath, hash)
+			this.cache.completeFile(filePath, hash, generation)
 			this.gate.reconciled(filePath)
 			this.failures.clear(toIndexPath(filePath, this.workspacePath), hash)
 			onComplete?.(selected.length)

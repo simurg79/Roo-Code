@@ -105,14 +105,9 @@
 		"title": "Indexation de la base de code",
 		"description": "Configurez les paramètres d'indexation de la base de code pour activer la recherche sémantique dans votre projet. <0>En savoir plus</0>",
 		"statusTitle": "Statut",
-		"indexingFilesRetrying": "Fichiers avec des erreurs d'indexation : {{count}}. Nouvelle tentative pour {{path}} : {{reason}}",
-		"indexingFilesFailed": "Fichiers avec des erreurs d'indexation : {{count}}. Tentatives automatiques terminées pour {{path}} : {{reason}}",
+		"indexingFilesFailed": "Fichiers qui n'ont pas pu être indexés : {{count}}. Exemple : {{path}} : {{reason}}",
 		"failedFileDetails": "Détails des fichiers en échec",
 		"failedFileReason": "Raison",
-		"failedFileStates": {
-			"retrying": "Nouvelle tentative automatique en attente",
-			"exhausted": "Tentatives automatiques terminées"
-		},
 		"failedFileActivities": {
 			"read": "Lire le fichier",
 			"parse": "Analyser le fichier",

@@ -10,6 +10,7 @@ import { toIndexPath } from "../glob/discovery-options"
 export class CacheManager implements ICacheManager {
 	private readonly cachePath: vscode.Uri
 	private fileHashes: Record<string, string> = {}
+	private fileGenerations: Record<string, number> = {}
 	private openFiles: Record<string, true> = {}
 	private watermark?: number
 	private saveTail: Promise<void> = Promise.resolve()
@@ -32,6 +33,7 @@ export class CacheManager implements ICacheManager {
 
 	async initialize(): Promise<void> {
 		this.fileHashes = {}
+		this.fileGenerations = {}
 		this.openFiles = {}
 		this.watermark = undefined
 		this.loadSucceeded = false
@@ -45,10 +47,18 @@ export class CacheManager implements ICacheManager {
 					if (typeof hash !== "string") throw new Error("Invalid indexing hash")
 					this.fileHashes[this.key(filePath)] = hash
 				}
+				// Optional and ignored by older builds, so the format stays version 2.
+				for (const [filePath, generation] of Object.entries(data.fileGenerations ?? {})) {
+					const key = this.key(filePath)
+					if (Number.isSafeInteger(generation) && Object.hasOwn(this.fileHashes, key)) {
+						this.fileGenerations[key] = generation as number
+					}
+				}
 				for (const [filePath, open] of Object.entries(data.openFiles)) {
 					if (open !== true) throw new Error("Invalid open-file record")
 					this.openFiles[this.key(filePath)] = true
 					delete this.fileHashes[this.key(filePath)]
+					delete this.fileGenerations[this.key(filePath)]
 				}
 				if (Number.isSafeInteger(data.generationWatermark) && data.generationWatermark >= 0) {
 					this.watermark = data.generationWatermark
@@ -62,6 +72,7 @@ export class CacheManager implements ICacheManager {
 			this.loadSucceeded = true
 		} catch {
 			this.fileHashes = {}
+			this.fileGenerations = {}
 			this.openFiles = {}
 			this.watermark = undefined
 		}
@@ -82,6 +93,7 @@ export class CacheManager implements ICacheManager {
 		const data = {
 			version: 2,
 			fileHashes: { ...this.fileHashes },
+			fileGenerations: { ...this.fileGenerations },
 			openFiles: { ...this.openFiles },
 			generationWatermark: this.watermark,
 		}
@@ -93,6 +105,7 @@ export class CacheManager implements ICacheManager {
 
 	async clearCacheFile(): Promise<void> {
 		this.fileHashes = {}
+		this.fileGenerations = {}
 		this.openFiles = {}
 		await this.saveNow()
 	}
@@ -104,13 +117,16 @@ export class CacheManager implements ICacheManager {
 	async invalidateFile(filePath: string): Promise<void> {
 		filePath = this.key(filePath)
 		delete this.fileHashes[filePath]
+		delete this.fileGenerations[filePath]
 		this.openFiles[filePath] = true
 		await this.saveNow()
 	}
 
-	completeFile(filePath: string, hash: string): void {
+	completeFile(filePath: string, hash: string, generation?: number): void {
 		filePath = this.key(filePath)
 		this.fileHashes[filePath] = hash
+		if (generation === undefined) delete this.fileGenerations[filePath]
+		else this.fileGenerations[filePath] = generation
 		delete this.openFiles[filePath]
 		this.debouncedSave()
 	}
@@ -118,6 +134,7 @@ export class CacheManager implements ICacheManager {
 	completeRemoval(filePath: string): void {
 		filePath = this.key(filePath)
 		delete this.fileHashes[filePath]
+		delete this.fileGenerations[filePath]
 		delete this.openFiles[filePath]
 		this.debouncedSave()
 	}
@@ -142,6 +159,14 @@ export class CacheManager implements ICacheManager {
 
 	getHash(filePath: string): string | undefined {
 		return this.fileHashes[this.key(filePath)]
+	}
+
+	getGeneration(filePath: string): number | undefined {
+		return this.fileGenerations[this.key(filePath)]
+	}
+
+	isOpen(filePath: string): boolean {
+		return Object.hasOwn(this.openFiles, this.key(filePath))
 	}
 
 	async flush(): Promise<void> {
