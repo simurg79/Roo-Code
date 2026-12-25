@@ -103,7 +103,7 @@ describe("ClineProvider.delegateParentAndOpenChild()", () => {
 		expect(providerEmit).toHaveBeenCalledWith(RooCodeEventName.TaskDelegated, "parent-1", "child-1")
 
 		// Mode switch
-		expect(handleModeSwitch).toHaveBeenCalledWith("code")
+		expect(handleModeSwitch).toHaveBeenCalledWith("code", { seed: false })
 	})
 
 	it("calls child.start() only after parent metadata is persisted (no race condition)", async () => {

@@ -81,6 +81,7 @@ describe("Single-open-task invariant", () => {
 		const provider = {
 			getCurrentTask: vi.fn(() => undefined), // ensure not rehydrating
 			removeClineFromStack,
+			popForHistoryOpen: (ClineProvider.prototype as any).popForHistoryOpen,
 			addClineToStack,
 			updateGlobalState,
 			log: vi.fn(),

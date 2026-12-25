@@ -26,6 +26,7 @@ vi.mock("vscode", () => ({
 			dispose: vi.fn(),
 		}),
 		onDidChangeWorkspaceFolders: vi.fn(),
+		onDidChangeConfiguration: vi.fn(),
 	},
 	languages: {
 		registerCodeActionsProvider: vi.fn(),
@@ -155,6 +156,31 @@ vi.mock("../core/webview/ClineProvider", async () => {
 		),
 	}
 })
+
+// In parallel tests, loading these modules and their many dependencies from scratch can time out.
+vi.mock("@roo-code/core", () => ({
+	customToolRegistry: { setExtensionPath: vi.fn() },
+}))
+
+vi.mock("../utils/networkProxy", () => ({
+	initializeNetworkProxy: vi.fn().mockResolvedValue(undefined),
+}))
+
+vi.mock("../utils/debugTiming", () => ({
+	initTimingDiagnostics: vi.fn(),
+}))
+
+vi.mock("../integrations/openai-codex/oauth", () => ({
+	openAiCodexOAuthManager: { initialize: vi.fn() },
+}))
+
+vi.mock("../core/task-persistence/TaskHistoryStore", () => ({
+	TaskHistoryStore: { disposeAll: vi.fn().mockResolvedValue(undefined) },
+}))
+
+vi.mock("../services/glob/discovery-options", () => ({
+	setDiscoveryOutputChannel: vi.fn(),
+}))
 
 // Mock modelCache to prevent network requests during module loading
 vi.mock("../api/providers/fetchers/modelCache", () => ({
