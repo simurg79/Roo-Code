@@ -30,6 +30,23 @@ realRipgrep("search with real ripgrep", () => {
 		return absolutePath
 	}
 
+	let configDir: string
+	let savedConfigPath: string | undefined
+
+	// rg's default thread pool costs ~0.5 s per spawn on many-core Windows; these tests spawn dozens.
+	beforeAll(async () => {
+		savedConfigPath = process.env.RIPGREP_CONFIG_PATH
+		configDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "roo-rg-config-"))
+		process.env.RIPGREP_CONFIG_PATH = path.join(configDir, "ripgreprc")
+		await fs.promises.writeFile(process.env.RIPGREP_CONFIG_PATH, "--threads=1\n")
+	})
+
+	afterAll(async () => {
+		if (savedConfigPath === undefined) delete process.env.RIPGREP_CONFIG_PATH
+		else process.env.RIPGREP_CONFIG_PATH = savedConfigPath
+		await fs.promises.rm(configDir, { recursive: true, force: true })
+	})
+
 	beforeEach(async () => {
 		settings.respectGitignore = true
 		settings.followSymlinks = false
@@ -44,7 +61,7 @@ realRipgrep("search with real ripgrep", () => {
 	})
 
 	afterEach(async () => {
-		await fs.promises.rm(fixture, { recursive: true, force: true })
+		await fs.promises.rm(fixture, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 })
 	})
 
 	it("preserves unlisted outside results", async () => {
