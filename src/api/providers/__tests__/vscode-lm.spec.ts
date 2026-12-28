@@ -38,6 +38,7 @@ vi.mock("vscode", () => {
 			onDidChangeConfiguration: vi.fn((_callback) => ({
 				dispose: vi.fn(),
 			})),
+			getConfiguration: () => ({ get: (_key: string, fallback: unknown) => fallback }),
 		},
 		CancellationTokenSource: vi.fn(() => {
 			const token = { isCancellationRequested: false, onCancellationRequested: vi.fn() }
@@ -2618,7 +2619,10 @@ describe("VsCodeLmHandler", () => {
 			mockLanguageModelChat.countTokens.mockImplementation(() => new Promise(() => {}))
 			try {
 				// String inputs take the same timeout path without needing a constructible message mock.
-				const counting = handler["calculateTotalInputTokens"](["one", "two", "three"] as any)
+				const counting = handler["calculateTotalInputTokens"](["one", "two", "three"] as any, false, {
+					isCancellationRequested: false,
+					onCancellationRequested: vi.fn(),
+				} as any)
 				await vi.advanceTimersByTimeAsync(5_000)
 				await counting
 				const timeoutWarnings = warn.mock.calls.filter(

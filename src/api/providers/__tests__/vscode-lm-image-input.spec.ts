@@ -59,7 +59,10 @@ vi.mock("vscode", () => {
 		LanguageModelToolResultPart,
 		LanguageModelChatMessage,
 		LanguageModelChatMessageRole: { Assistant: "assistant", User: "user" },
-		workspace: { onDidChangeConfiguration: vi.fn(() => ({ dispose: vi.fn() })) },
+		workspace: {
+			onDidChangeConfiguration: vi.fn(() => ({ dispose: vi.fn() })),
+			getConfiguration: () => ({ get: (_key: string, fallback: unknown) => fallback }),
+		},
 		lm: { selectChatModels: vi.fn().mockResolvedValue([]) },
 		CancellationTokenSource: class {
 			listeners: Array<() => void> = []
@@ -330,7 +333,12 @@ describe("VS Code LM provider image-input contract", () => {
 			countToken = token
 			return 0
 		})
-		await expectMeasurementFailure(handler, client)
+		// Request-source cancellation during counting reports user cancellation (timeout design D7/D11).
+		const error = await send(handler, imageMessages()).catch((failure: unknown) => failure)
+		expect((error as Error).message).toBe("Roo Code <Language Model API>: Request cancelled by user")
+		expect(checkContextWindowExceededError(error)).toBe(false)
+		expect(client.sendRequest).not.toHaveBeenCalled()
+		expect(handler["currentRequestCancellation"]).toBeNull()
 		expect(countToken?.isCancellationRequested).toBe(true)
 	})
 
