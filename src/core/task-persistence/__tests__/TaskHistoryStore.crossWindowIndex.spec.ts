@@ -365,6 +365,7 @@ describe("TaskHistoryStore cross-window index integrity", () => {
 
 		// proper-lockfile alternates real libuv fs callbacks with retry setTimeout calls;
 		// wait for each fs callback to arm its fake timer before advancing simulated time.
+		// Use 1 s steps: 100 ms steps take ~160 real I/O rounds and time out under load.
 		async function driveFakeTimersWithRealIo(targetMs: number, isDone: () => boolean): Promise<number> {
 			let advancedMs = 0
 			while (advancedMs < targetMs && !isDone()) {
@@ -375,11 +376,20 @@ describe("TaskHistoryStore cross-window index integrity", () => {
 				if (isDone() || vi.getTimerCount() === 0) {
 					break
 				}
-				const step = Math.min(100, targetMs - advancedMs)
+				const step = Math.min(1000, targetMs - advancedMs)
 				await vi.advanceTimersByTimeAsync(step)
 				advancedMs += step
 			}
 			return advancedMs
+		}
+
+		// Switching to real timers early strands fake lock retries and hangs the store indefinitely.
+		async function settleBeforeRealTimers(isDone: () => boolean, releaseExternalLock: () => Promise<void>) {
+			await releaseExternalLock().catch(() => {})
+			while (!isDone()) {
+				await driveFakeTimersWithRealIo(1000, isDone)
+			}
+			vi.useRealTimers()
 		}
 
 		afterEach(() => {
@@ -422,15 +432,14 @@ describe("TaskHistoryStore cross-window index integrity", () => {
 				const flushPromise = storeA.flushIndex().finally(() => {
 					settled = true
 				})
-
-				const waitedMs = await driveFakeTimersWithRealIo(15000, () => settled)
-				expect(waitedMs).toBe(15000)
-				expect(settled).toBe(false)
-
-				await releaseExternalLock()
-				await driveFakeTimersWithRealIo(1000, () => settled)
+				try {
+					const waitedMs = await driveFakeTimersWithRealIo(15000, () => settled)
+					expect(waitedMs).toBe(15000)
+					expect(settled).toBe(false)
+				} finally {
+					await settleBeforeRealTimers(() => settled, releaseExternalLock)
+				}
 				await flushPromise
-				expect(settled).toBe(true)
 			} finally {
 				vi.useRealTimers()
 				await releaseExternalLock().catch(() => {})
@@ -462,7 +471,12 @@ describe("TaskHistoryStore cross-window index integrity", () => {
 						settled = true
 					})
 
-				const waitedMs = await driveFakeTimersWithRealIo(21000, () => settled)
+				let waitedMs = 0
+				try {
+					waitedMs = await driveFakeTimersWithRealIo(21000, () => settled)
+				} finally {
+					await settleBeforeRealTimers(() => settled, releaseExternalLock)
+				}
 				await flushPromise
 				expect(caughtError?.code).toBe("ELOCKED")
 				expect(waitedMs).toBeGreaterThanOrEqual(16000)
@@ -744,15 +758,14 @@ describe("TaskHistoryStore cross-window index integrity", () => {
 				const disposePromise = storeA.dispose().then(() => {
 					disposed = true
 				})
-
-				const waitedMs = await driveFakeTimersWithRealIo(15000, () => disposed)
-				expect(waitedMs).toBe(15000)
-				expect(disposed).toBe(false)
-
-				await releaseExternalLock()
-				await driveFakeTimersWithRealIo(1000, () => disposed)
+				try {
+					const waitedMs = await driveFakeTimersWithRealIo(15000, () => disposed)
+					expect(waitedMs).toBe(15000)
+					expect(disposed).toBe(false)
+				} finally {
+					await settleBeforeRealTimers(() => disposed, releaseExternalLock)
+				}
 				await disposePromise
-				expect(disposed).toBe(true)
 			} finally {
 				vi.useRealTimers()
 				await releaseExternalLock().catch(() => {})
