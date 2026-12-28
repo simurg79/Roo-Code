@@ -78,6 +78,7 @@ describe("Task.ask queued message drain", () => {
 	] as const)("marks %s ask as isAnswered when draining a queued message", async (type, text) => {
 		const task = Object.create(Task.prototype) as Task
 		;(task as any).abort = false
+		;(task as any).lifecycleAbortController = new AbortController()
 		;(task as any).clineMessages = []
 		;(task as any).askResponse = undefined
 		;(task as any).askResponseText = undefined
